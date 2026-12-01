@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.sshr.remote</string>
+	<key>CFBundleName</key>
+	<string>SSHRemote</string>
+	<key>CFBundleDisplayName</key>
+	<string>SSH Remote</string>
+	<key>CFBundleExecutable</key>
+	<string>sshr</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.3</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>SSH Remote 需要录制屏幕，才能在本机被控制时把画面发送给通过 SSH 连接的控制端。</string>
+	<key>NSAccessibilityUsageDescription</key>
+	<string>SSH Remote 需要辅助功能权限，才能在本机被控制时执行控制端发来的键盘和鼠标操作。</string>
+</dict>
+</plist>

@@ -1,0 +1,23 @@
+[package]
+name = "sshr-proto"
+description = "Wire protocol, framing and transport threads shared by sshr and sshr-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_bytes.workspace = true
+postcard.workspace = true
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+
+[features]
+# `logging::init_stderr` and friends, shared by both binaries.
+logging = ["dep:tracing-subscriber"]
+# `dialog::prompt` / `alert` (osascript) for the apps' Finder launch mode.
+dialog = []
+# Helpers for integration tests that run the binaries as child processes.
+test-support = []

@@ -1,0 +1,74 @@
+//! sshr wire protocol: message types, framing, magic handshake prefix,
+//! priority send queue, reader/writer threads and clipboard chunking.
+//!
+//! Typical use on either side:
+//!
+//! ```no_run
+//! # fn demo(stream: std::os::unix::net::UnixStream) -> Result<(), sshr_proto::ProtoError> {
+//! use sshr_proto::{Connection, FrameReader, Message};
+//! let mut reader = FrameReader::new(stream.try_clone()?);
+//! let skipped = reader.find_magic()?; // client side only
+//! // The writer half-closes the socket when done, so the peer sees EOF even
+//! // though the reader still holds a clone of it.
+//! let conn = Connection::spawn(reader, stream);
+//! conn.queue.send(Message::RequestKeyframe).ok();
+//! while let Ok(msg) = conn.incoming.recv() { /* handle */ let _ = (msg, skipped); }
+//! let (_read_result, _write_result) = conn.join();
+//! # Ok(()) }
+//! ```
+
+mod clipboard;
+#[cfg(feature = "dialog")]
+pub mod dialog;
+mod error;
+mod frame;
+#[cfg(feature = "logging")]
+pub mod logging;
+mod message;
+mod queue;
+#[cfg(feature = "test-support")]
+pub mod test_support;
+pub mod time;
+mod transport;
+
+use std::time::Duration;
+
+pub use clipboard::{split_clipboard, ClipboardAssembler, ClipboardData};
+pub use error::{ProtoError, QueueClosed, TrySendError};
+pub use frame::{encode_frame, write_frame, write_magic, FrameReader};
+pub use message::{
+    ClipboardChunk, ClipboardKind, DisplayInfo, Hello, HelloAck, Message, MouseButtonKind,
+    Permissions, Priority, Quality, ScrollUnit, VideoFrame,
+};
+pub use queue::{send_queue, QueueReceiver, SendQueue};
+pub use transport::{spawn_reader, spawn_writer, Connection, JoinResult, PendingJoin, ShutdownWrite};
+
+/// Re-exported so downstream crates use the same channel type as `Connection::incoming`.
+pub use crossbeam_channel;
+
+/// Bumped on any incompatible change to `Message`.
+pub const PROTO_VERSION: u32 = 2;
+
+/// Sent by the host before the first frame; lets the client skip shell banner noise.
+pub const MAGIC: [u8; 6] = *b"SSHR\x00\x01";
+
+/// The magic must start within this many bytes of the stream.
+pub const MAGIC_SEARCH_LIMIT: usize = 64 * 1024;
+
+/// Upper bound for one encoded message (length prefix excluded).
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// Max queued, not-yet-written video frames; encoders only encode when below this.
+pub const VIDEO_QUEUE_CAPACITY: usize = 2;
+
+/// Max payload bytes per `ClipboardChunk`.
+pub const CLIPBOARD_CHUNK_SIZE: usize = 256 * 1024;
+
+/// Clipboard contents larger than this are not synced.
+pub const MAX_CLIPBOARD_LEN: usize = 32 * 1024 * 1024;
+
+/// Client sends `Ping` at this interval.
+pub const PING_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Connection is considered dead after this long without any incoming message.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
