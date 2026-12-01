@@ -4,7 +4,8 @@
 //! Command line mode connects at start and exits when the session ends; home
 //! mode (opened from Finder) shows the home window, which can start sessions
 //! and stays open after they end. Closing the home window only hides it, as
-//! usual on macOS: the app quits from the menu, and a Dock icon click shows
+//! usual on macOS: the app quits from the menu or with Cmd+Q in the home
+//! window (the remote window forwards Cmd+Q), and a Dock icon click shows
 //! the window again.
 
 use std::sync::Arc;
@@ -13,8 +14,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId;
 
 use crate::cli::Args;
@@ -84,6 +86,7 @@ struct Home {
     ui: HomeUi,
     /// When egui asked to be drawn again without new input.
     repaint_at: Option<Instant>,
+    modifiers: ModifiersState,
 }
 
 /// The current session. In home mode it outlives its window until the
@@ -146,7 +149,7 @@ impl Shell {
         match EguiWindow::open(event_loop, "SSH Remote", HOME_SIZE) {
             Ok(window) => {
                 crate::theme::apply(window.ctx());
-                self.home = Some(Home { window, ui: HomeUi::new(Prefs::load()), repaint_at: None });
+                self.home = Some(Home { window, ui: HomeUi::new(Prefs::load()), repaint_at: None, modifiers: ModifiersState::empty() });
                 self.host_op(HostOp::Refresh);
             }
             Err(e) => {
@@ -372,6 +375,16 @@ impl Shell {
                 return;
             }
             WindowEvent::RedrawRequested => return self.paint_home(event_loop),
+            WindowEvent::ModifiersChanged(m) => {
+                if let Some(home) = &mut self.home {
+                    home.modifiers = m.state();
+                }
+            }
+            WindowEvent::KeyboardInput { event: key, .. }
+                if self.home.as_ref().is_some_and(|h| is_quit_shortcut(key, h.modifiers)) =>
+            {
+                return event_loop.exit();
+            }
             // Permissions may have been changed in System Settings meanwhile.
             WindowEvent::Focused(true) if self.home.as_ref().is_some_and(|h| !h.ui.host_busy) => {
                 self.host_op(HostOp::Refresh)
@@ -382,6 +395,14 @@ impl Shell {
             home.window.on_event(&event);
         }
     }
+}
+
+/// Cmd+Q. The menu has no key equivalents so the remote window can forward
+/// it; the home window handles it here instead.
+fn is_quit_shortcut(event: &KeyEvent, modifiers: ModifiersState) -> bool {
+    let q = event.physical_key == PhysicalKey::Code(KeyCode::KeyQ)
+        || matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("q"));
+    q && event.state == ElementState::Pressed && modifiers == ModifiersState::SUPER
 }
 
 impl ApplicationHandler<UiEvent> for Shell {
