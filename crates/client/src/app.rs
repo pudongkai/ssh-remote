@@ -3,7 +3,9 @@
 //!
 //! Command line mode connects at start and exits when the session ends; home
 //! mode (opened from Finder) shows the home window, which can start sessions
-//! and stays open after they end.
+//! and stays open after they end. Closing the home window only hides it, as
+//! usual on macOS: the app quits from the menu, and a Dock icon click shows
+//! the window again.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,6 +41,8 @@ pub enum UiEvent {
     Stopped { id: u64, outcome: Outcome },
     Menu(MenuAction),
     Host(HostReply),
+    /// The Dock icon was clicked.
+    Reopen,
 }
 
 fn create_event_loop() -> Result<EventLoop<UiEvent>> {
@@ -65,6 +69,10 @@ pub fn run_cli(args: &Args) -> Result<Outcome> {
 /// Shows the home window until the user closes it.
 pub fn run_home() -> Result<()> {
     let event_loop = create_event_loop()?;
+    let proxy = event_loop.create_proxy();
+    crate::reopen::install(move || {
+        let _ = proxy.send_event(UiEvent::Reopen);
+    });
     let mut shell = Shell::new(event_loop.create_proxy(), true);
     event_loop.run_app(&mut shell)?;
     shell.shutdown();
@@ -258,10 +266,15 @@ impl Shell {
             ui.conn = ConnState::Idle;
             ui.conn_note = Some(note);
         });
+        self.show_home();
+        self.sync_menu();
+    }
+
+    fn show_home(&self) {
         if let Some(home) = &self.home {
+            home.window.window().set_visible(true);
             home.window.window().focus_window();
         }
-        self.sync_menu();
     }
 
     fn on_menu(&mut self, event_loop: &ActiveEventLoop, action: MenuAction) {
@@ -352,7 +365,12 @@ impl Shell {
 
     fn on_home_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         match &event {
-            WindowEvent::CloseRequested => return event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if let Some(home) = &self.home {
+                    home.window.window().set_visible(false);
+                }
+                return;
+            }
             WindowEvent::RedrawRequested => return self.paint_home(event_loop),
             // Permissions may have been changed in System Settings meanwhile.
             WindowEvent::Focused(true) if self.home.as_ref().is_some_and(|h| !h.ui.host_busy) => {
@@ -396,6 +414,7 @@ impl ApplicationHandler<UiEvent> for Shell {
             UiEvent::Stopped { id, outcome } => self.on_stopped(id, outcome),
             UiEvent::Menu(action) => self.on_menu(event_loop, action),
             UiEvent::Host(reply) => self.on_host_reply(reply),
+            UiEvent::Reopen => self.show_home(),
         }
     }
 

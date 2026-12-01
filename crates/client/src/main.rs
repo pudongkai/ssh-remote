@@ -16,6 +16,7 @@ mod launcher;
 mod menu;
 mod prefs;
 mod remote;
+mod reopen;
 mod render;
 mod session;
 mod theme;

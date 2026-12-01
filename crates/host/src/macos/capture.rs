@@ -94,7 +94,10 @@ fn stream_configuration(width: u32, height: u32, fps: u32) -> Retained<SCStreamC
         config.setHeight(height as usize);
         config.setPixelFormat(FORMAT_420V);
         config.setMinimumFrameInterval(CMTime::new(1, fps.max(1) as i32));
-        config.setShowsCursor(true);
+        // The controller shows its own system cursor over the picture, which
+        // moves without waiting for capture, encoding and the link; a captured
+        // cursor would trail it by that whole delay.
+        config.setShowsCursor(false);
         config.setQueueDepth(3);
         config
     }

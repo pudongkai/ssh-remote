@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "sshr-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2601,6 +2601,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "muda",
+ "objc2 0.6.5",
  "openh264",
  "pollster",
  "sshr-clipboard",
@@ -2614,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "sshr-clipboard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -2628,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "sshr-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -2652,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "sshr-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-channel",
  "postcard",
