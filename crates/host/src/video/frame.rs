@@ -20,6 +20,9 @@ pub struct RawFrame {
     pub data: Vec<u8>,
     /// Wall-clock capture time (`sshr_proto::time::now_us`).
     pub capture_ts_us: u64,
+    /// Only a small part of the screen changed since the previous frame; the
+    /// encoder may hold such frames back to limit their rate.
+    pub minor_change: bool,
 }
 
 impl std::fmt::Debug for RawFrame {
@@ -46,7 +49,7 @@ impl RawFrame {
         ensure!(width.is_multiple_of(2) && height.is_multiple_of(2), "4:2:0 frame needs even size, got {width}x{height}");
         let expected = yuv420_len(width, height);
         ensure!(data.len() == expected, "frame {width}x{height} needs {expected} bytes, got {}", data.len());
-        Ok(RawFrame { width, height, format, data, capture_ts_us })
+        Ok(RawFrame { width, height, format, data, capture_ts_us, minor_change: false })
     }
 
     /// Builds a packed NV12 frame from strided planes (e.g. a locked CVPixelBuffer).

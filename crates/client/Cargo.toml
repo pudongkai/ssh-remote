@@ -28,6 +28,7 @@ egui-wgpu = { version = "0.37", default-features = false, features = ["winit", "
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.22.0", default-features = false }
 objc2 = "0.6"
+security-framework = "3"
 
 [dev-dependencies]
 sshr-proto = { workspace = true, features = ["test-support"] }

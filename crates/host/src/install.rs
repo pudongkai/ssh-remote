@@ -77,6 +77,17 @@ pub fn service_running() -> bool {
     Agent::gui().ok().and_then(|agent| agent.status()).is_some_and(|status| status.running)
 }
 
+/// Whether the running service was started from a different copy of the
+/// executable than this one, e.g. the app was replaced by a new version while
+/// the old service kept running. Services that predate the build stamp count
+/// as outdated.
+pub fn service_outdated() -> bool {
+    let Ok(layout) = Layout::current() else { return false };
+    let Ok(ours) = server::exe_fingerprint(&layout.exe) else { return false };
+    let running = fs::read_to_string(server::build_stamp_path(&layout.socket)).unwrap_or_default();
+    running.trim() != ours
+}
+
 /// Stops the service and removes the plist and socket. The app and logs stay.
 pub fn uninstall() -> Result<()> {
     let layout = Layout::current()?;
@@ -85,6 +96,7 @@ pub fn uninstall() -> Result<()> {
     remove_file_if_present(&layout.plist)?;
     remove_file_if_present(&layout.login_plist)?;
     remove_stale_socket(&layout.socket)?;
+    remove_file_if_present(&server::build_stamp_path(&layout.socket))?;
     tracing::info!(logs = %layout.log_dir.display(), "service uninstalled, logs kept");
     Ok(())
 }

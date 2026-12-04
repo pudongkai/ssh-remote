@@ -12,6 +12,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
 use crate::decode::FrameSlot;
+use crate::aspect;
 use crate::geometry::{fit_size, to_remote};
 use crate::input::{button_message, key_message, scroll_message};
 use crate::menu::quality_label;
@@ -178,6 +179,7 @@ impl SessionView {
         let limit = monitor.map_or((1600.0, 1000.0), |s| (s.width * MAX_SCREEN_SHARE, s.height * MAX_SCREEN_SHARE));
         let (width, height) = fit_size((c.display.width_pt, c.display.height_pt), limit);
         let _ = self.window.request_inner_size(LogicalSize::new(width, height));
+        aspect::lock_aspect_ratio(&self.window, c.display.width_pt, c.display.height_pt);
         self.connected = Some(c);
         self.update_title();
     }

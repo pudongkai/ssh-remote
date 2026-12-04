@@ -34,6 +34,28 @@ pub fn socket_path() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join("Library/Application Support/sshr/host.sock"))
 }
 
+/// Where the service records which build of the executable it runs:
+/// `host.build` next to the socket.
+pub fn build_stamp_path(socket: &Path) -> PathBuf {
+    socket.with_extension("build")
+}
+
+/// Identifies one copy of an executable file. Replacing the app (a new
+/// version, or a rebuild) gives the file a new inode or mtime, so a service
+/// started from the old file no longer matches.
+pub fn exe_fingerprint(exe: &Path) -> Result<String> {
+    let meta = fs::metadata(exe).with_context(|| format!("stat {}", exe.display()))?;
+    Ok(format!("{}:{}:{}:{}.{}", meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+}
+
+/// Lets the app notice a service still running a replaced executable.
+fn write_build_stamp(socket: &Path) -> Result<()> {
+    let exe = std::env::current_exe().context("current executable")?;
+    let exe = exe.canonicalize().with_context(|| format!("resolve {}", exe.display()))?;
+    let stamp = build_stamp_path(socket);
+    fs::write(&stamp, exe_fingerprint(&exe)?).with_context(|| format!("write {}", stamp.display()))
+}
+
 /// Prepares the socket directory, clears a stale socket and binds a new one (0600).
 /// Fails if another server is already listening on `path`.
 pub fn bind_socket(path: &Path) -> Result<UnixListener> {
@@ -125,6 +147,9 @@ pub fn own_uid() -> u32 {
 /// handshake replaces the current session.
 pub fn serve_socket(path: &Path, platform: Arc<dyn Platform>) -> Result<()> {
     let listener = bind_socket(path)?;
+    if let Err(e) = write_build_stamp(path) {
+        tracing::warn!(error = %e, "cannot record service build");
+    }
     let uid = own_uid();
     tracing::info!(path = %path.display(), uid, "listening");
     let current: CurrentSession = Arc::default();

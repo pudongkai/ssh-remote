@@ -46,7 +46,7 @@ pub fn spawn(op: HostOp, reply: impl FnOnce(HostReply) + Send + 'static) {
         .name("sshr-host-op".into())
         .spawn(move || {
             let outcome = match op {
-                HostOp::Refresh => None,
+                HostOp::Refresh => platform::restart_if_outdated(),
                 HostOp::Enable => Some(platform::enable()),
                 HostOp::Disable => Some(platform::disable()),
             };
@@ -94,6 +94,20 @@ mod platform {
         (install::service_running(), permissions::screen_capture_granted(), permissions::accessibility_trusted())
     }
 
+    /// Restarts a service that still runs a replaced copy of the app, so an
+    /// upgrade takes effect without the user restarting it by hand.
+    pub fn restart_if_outdated() -> Option<Result<String, String>> {
+        if !install::service_running() || !install::service_outdated() {
+            return None;
+        }
+        tracing::info!("host service runs an older build, restarting it");
+        Some(
+            install::install(&[HOST_COMMAND])
+                .map(|_| "SSHRemote 已更新，被控服务已重启为新版本。".into())
+                .map_err(|e| format!("重启被控服务失败：{e:#}")),
+        )
+    }
+
     /// Installs and (re)starts the service, then asks for missing permissions.
     pub fn enable() -> Result<String, String> {
         let pid = install::install(&[HOST_COMMAND]).map_err(|e| format!("启动被控服务失败：{e:#}"))?;
@@ -116,6 +130,10 @@ mod platform {
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
+    pub fn restart_if_outdated() -> Option<Result<String, String>> {
+        None
+    }
+
     pub fn state() -> (bool, bool, bool) {
         (false, false, false)
     }

@@ -9,7 +9,7 @@ use anyhow::Result;
 use sshr_clipboard::ClipboardSync;
 use sshr_proto::{DisplayInfo, Message, MouseButtonKind, Permissions, ScrollUnit};
 
-use crate::video::FrameSlot;
+use crate::video::{openh264_factory, EncoderFactory, FrameSlot};
 
 pub use fake::{FakePlatform, LogClipboard, NoopInjector};
 
@@ -78,6 +78,11 @@ pub trait Platform: Send + Sync {
     fn frame_source(&self) -> Result<Box<dyn FrameSource>>;
     fn input_injector(&self, display: &SelectedDisplay) -> Result<Box<dyn InputInjector>>;
     fn clipboard(&self) -> Box<dyn ClipboardSync>;
+
+    /// Encoders for video at `bits_per_pixel` per pixel per frame.
+    fn encoder_factory(&self, bits_per_pixel: f64) -> EncoderFactory {
+        openh264_factory(bits_per_pixel)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]

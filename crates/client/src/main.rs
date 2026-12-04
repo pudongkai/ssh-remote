@@ -4,14 +4,19 @@
 //! Without arguments (opened from Finder) it asks for the target in a dialog.
 
 mod app;
+mod askpass;
+mod aspect;
+mod banner;
 mod cli;
 mod decode;
 mod egui_window;
+mod fonts;
 mod geometry;
 mod headless;
 mod home;
 mod host_service;
 mod input;
+mod keychain;
 mod launcher;
 mod menu;
 mod prefs;
@@ -36,6 +41,10 @@ use crate::decode::FrameSlot;
 use crate::session::{EndReason, EventSink, Session};
 
 fn main() -> ExitCode {
+    if let Some(socket) = std::env::var_os(askpass::SOCKET_ENV) {
+        let prompt = std::env::args().nth(1).unwrap_or_default();
+        return askpass::helper_main(std::path::Path::new(&socket), &prompt);
+    }
     let argv = sshr_proto::dialog::args_without_psn();
     if argv.get(1).is_some_and(|a| a == cli::HOST_COMMAND) {
         return run_host(argv.into_iter().skip(2).collect());
@@ -69,10 +78,18 @@ pub struct Outcome {
     pub stderr: Vec<String>,
 }
 
-pub(crate) fn start_session(args: &cli::Args, slot: Arc<FrameSlot>, sink: EventSink) -> Result<Session> {
+/// Starts a session. With `askpass`, ssh's questions go to it instead of
+/// failing for lack of a terminal.
+pub(crate) fn start_session(
+    args: &cli::Args,
+    askpass: Option<&askpass::Responder>,
+    slot: Arc<FrameSlot>,
+    sink: EventSink,
+) -> Result<Session> {
     let hello = Hello::new(args.display, args.quality, args.fps);
-    let batch_mode = !std::io::stdin().is_terminal();
-    Session::start(args.transport_command(batch_mode), hello, slot, Box::new(NativeClipboard::from_env()), sink)
+    let batch_mode = askpass.is_none() && !std::io::stdin().is_terminal();
+    let env = askpass.map(askpass::Responder::env).unwrap_or_default();
+    Session::start(args.transport_command(batch_mode), &env, hello, slot, Box::new(NativeClipboard::from_env()), sink)
 }
 
 /// `--headless --frames N`. Returns whether N frames were decoded and the session ended cleanly.
@@ -82,7 +99,7 @@ fn run_headless(args: &cli::Args) -> Result<bool> {
     let sink: EventSink = Arc::new(move |e| {
         let _ = tx.send(e);
     });
-    let session = start_session(args, Arc::default(), sink)?;
+    let session = start_session(args, None, Arc::default(), sink)?;
     Ok(headless::run(session, rx, frames))
 }
 

@@ -37,10 +37,14 @@ impl FrameSlot {
     }
 
     /// Stores `frame`, replacing any frame not yet taken. Never blocks on the encoder.
-    pub fn put(&self, frame: RawFrame) {
+    pub fn put(&self, mut frame: RawFrame) {
         let mut state = self.lock();
         if state.closed {
             return;
+        }
+        // The replaced frame's changes are now carried by this one.
+        if let Some(old) = &state.frame {
+            frame.minor_change &= old.minor_change;
         }
         state.frame = Some(frame);
         drop(state);
@@ -100,6 +104,23 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert!(matches!(slot.take_timeout(Duration::from_millis(5)), SlotWait::Timeout));
+    }
+
+    #[test]
+    fn replaced_major_change_keeps_frame_major() {
+        let slot = FrameSlot::new();
+        slot.put(frame(1));
+        slot.put(RawFrame { minor_change: true, ..frame(2) });
+        match slot.take_timeout(Duration::ZERO) {
+            SlotWait::Frame(f) => assert!(!f.minor_change),
+            other => panic!("unexpected {other:?}"),
+        }
+        slot.put(RawFrame { minor_change: true, ..frame(3) });
+        slot.put(RawFrame { minor_change: true, ..frame(4) });
+        match slot.take_timeout(Duration::ZERO) {
+            SlotWait::Frame(f) => assert!(f.minor_change),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

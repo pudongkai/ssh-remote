@@ -19,11 +19,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId;
 
+use crate::askpass::{AskOutcome, Responder};
 use crate::cli::Args;
 use crate::decode::FrameSlot;
 use crate::egui_window::EguiWindow;
 use crate::home::{ConnState, HomeAction, HomeUi, Note};
 use crate::host_service::{self, HostOp, HostReply};
+use crate::keychain;
 use crate::launcher::{failure_message, failure_summary};
 use crate::menu::{MenuAction, SettingsMenu};
 use crate::prefs::Prefs;
@@ -34,7 +36,7 @@ use crate::{start_session, Outcome};
 
 /// How long the disconnect reason stays in the title before command line mode exits.
 const EXIT_DELAY: Duration = Duration::from_secs(3);
-const HOME_SIZE: LogicalSize<f64> = LogicalSize::new(520.0, 800.0);
+const HOME_SIZE: LogicalSize<f64> = LogicalSize::new(540.0, 880.0);
 
 pub enum UiEvent {
     /// From the session with this id; events of an earlier session are dropped.
@@ -99,6 +101,45 @@ struct Active {
     stderr: StderrTail,
     /// Command line mode: when to exit after the session ended.
     close_at: Option<Instant>,
+    /// Home mode: answers ssh's password and host key questions.
+    askpass: Option<Responder>,
+    login: Login,
+}
+
+/// How the home window asked to log in to a target.
+#[derive(Default)]
+pub struct Login {
+    /// Typed in the home window, or loaded from the keychain.
+    pub password: Option<String>,
+    /// Save the typed password to the keychain once it is accepted, or drop
+    /// the saved one when false.
+    pub remember: bool,
+    pub from_keychain: bool,
+}
+
+impl Login {
+    /// The typed password, else the one saved for `target`.
+    fn resolve(target: &str, typed: Option<String>, remember: bool) -> Login {
+        match typed {
+            Some(password) => Login { password: Some(password), remember, from_keychain: false },
+            None => {
+                let saved = keychain::load(target);
+                Login { from_keychain: saved.is_some(), password: saved, remember: true }
+            }
+        }
+    }
+
+    /// Updates the keychain after the server accepted the login.
+    fn on_accepted(&mut self, target: &str) {
+        if self.from_keychain {
+            return;
+        }
+        match (self.password.take(), self.remember) {
+            (Some(password), true) => keychain::save(target, &password),
+            (Some(_), false) => keychain::forget(target),
+            (None, _) => {}
+        }
+    }
 }
 
 struct Shell {
@@ -159,9 +200,9 @@ impl Shell {
         }
     }
 
-    fn connect(&mut self, event_loop: &ActiveEventLoop, args: Args) {
+    fn connect(&mut self, event_loop: &ActiveEventLoop, args: Args, login: Login) {
         let target = args.label();
-        match self.start(event_loop, &args) {
+        match self.start(event_loop, &args, login) {
             Ok(active) => {
                 self.active = Some(active);
                 if let Some(home) = &mut self.home {
@@ -182,13 +223,21 @@ impl Shell {
         }
     }
 
-    fn start(&mut self, event_loop: &ActiveEventLoop, args: &Args) -> Result<Active> {
+    fn start(&mut self, event_loop: &ActiveEventLoop, args: &Args, mut login: Login) -> Result<Active> {
         self.next_id += 1;
         let id = self.next_id;
         let send = self.sender();
         let sink: EventSink = Arc::new(move |event| send(UiEvent::Session { id, event }));
         let slot = Arc::new(FrameSlot::default());
-        let session = start_session(args, slot.clone(), sink)?;
+        // The responder gets its own copy; `login` keeps one to save once accepted.
+        let askpass = match self.home_mode {
+            true => Some(Responder::start(&args.label(), login.password.clone())?),
+            false => None,
+        };
+        if login.from_keychain {
+            login.password = None;
+        }
+        let session = start_session(args, askpass.as_ref(), slot.clone(), sink)?;
         let stderr = session.stderr_tail();
         let view = match SessionView::open(event_loop, args.label(), args.quality, args.fps, slot) {
             Ok(view) => view,
@@ -198,7 +247,7 @@ impl Shell {
             }
         };
         tracing::info!(id, target = args.label(), "session started");
-        Ok(Active { id, target: args.label(), view: Some(view), session: Some(session), stderr, close_at: None })
+        Ok(Active { id, target: args.label(), view: Some(view), session: Some(session), stderr, close_at: None, askpass, login })
     }
 
     /// Ends the current session: right away in command line mode (exiting),
@@ -251,6 +300,7 @@ impl Shell {
         }
         let target = active.target.clone();
         if connected {
+            active.login.on_accepted(&target);
             self.with_home(|ui| ui.conn = ConnState::Connected(target));
         }
         if ended && home_mode {
@@ -261,13 +311,23 @@ impl Shell {
     fn on_stopped(&mut self, id: u64, outcome: Outcome) {
         let Some(active) = self.active.take_if(|a| a.id == id) else { return };
         tracing::info!(id, reason = %outcome.reason, "session stopped");
+        let asked = active.askpass.as_ref().map(Responder::outcome).unwrap_or_default();
+        if asked.password_rejected && active.login.from_keychain {
+            keychain::forget(&active.target);
+        }
         let note = match &outcome.reason {
             reason if reason.is_clean() => Note::info(format!("已断开与 {} 的连接。", active.target)),
-            _ => Note::error(failure_summary(&active.target, &outcome)).with_detail(failure_message(&active.target, &outcome)),
+            _ => login_failure_note(&active.target, asked).unwrap_or_else(|| {
+                Note::error(failure_summary(&active.target, &outcome)).with_detail(failure_message(&active.target, &outcome))
+            }),
         };
+        let wants_password = asked.password_needed || asked.password_rejected;
         self.with_home(|ui| {
             ui.conn = ConnState::Idle;
             ui.conn_note = Some(note);
+            if wants_password {
+                ui.ask_for_password(&active.target);
+            }
         });
         self.show_home();
         self.sync_menu();
@@ -347,13 +407,15 @@ impl Shell {
 
     fn on_home_action(&mut self, event_loop: &ActiveEventLoop, action: HomeAction) {
         match action {
-            HomeAction::Connect(target) => {
+            HomeAction::Connect { target, password, remember } => {
                 let Some(home) = &self.home else { return };
                 let args = Args::for_target(&target, home.ui.prefs.quality, home.ui.prefs.fps);
-                self.connect(event_loop, args);
+                let login = Login::resolve(&target, password, remember);
+                self.connect(event_loop, args, login);
             }
             HomeAction::Disconnect => self.finish(event_loop),
             HomeAction::Forget(target) => self.with_home(|ui| {
+                keychain::forget(&target);
                 ui.prefs.forget(&target);
                 ui.prefs.save();
             }),
@@ -415,7 +477,7 @@ impl ApplicationHandler<UiEvent> for Shell {
             self.sync_menu();
         }
         if let Some(args) = self.pending.take() {
-            self.connect(event_loop, args);
+            self.connect(event_loop, args, Login::default());
         }
     }
 
@@ -463,5 +525,18 @@ impl ApplicationHandler<UiEvent> for Shell {
             }
         }
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+}
+
+/// Explains a failure caused by the login itself rather than the network.
+fn login_failure_note(target: &str, asked: AskOutcome) -> Option<Note> {
+    if asked.password_rejected {
+        Some(Note::error(format!("{target} 的密码不正确，请重新输入。")))
+    } else if asked.password_needed {
+        Some(Note::error(format!("{target} 需要密码登录，请输入密码后重新连接。")))
+    } else if asked.host_key_declined {
+        Some(Note::info(format!("没有信任 {target} 的主机指纹，已取消连接。")))
+    } else {
+        None
     }
 }

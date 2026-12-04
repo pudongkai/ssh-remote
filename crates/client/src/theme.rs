@@ -1,5 +1,5 @@
-//! Look of the home window: macOS-like light and dark palettes that follow
-//! the system appearance, spacing and type sizes.
+//! Look of the home window: navy and cyan light and dark palettes taken from
+//! the app icon, following the system appearance, plus spacing and type sizes.
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Theme, ThemePreference, Vec2};
 
@@ -17,38 +17,51 @@ pub struct Palette {
     pub text: Color32,
     pub muted: Color32,
     pub accent: Color32,
+    /// Text on an `accent` fill.
+    pub on_accent: Color32,
     pub green: Color32,
     pub orange: Color32,
     pub red: Color32,
 }
 
 const LIGHT: Palette = Palette {
-    window: Color32::from_rgb(0xf2, 0xf2, 0xf7),
+    window: Color32::from_rgb(0xf3, 0xf5, 0xf8),
     card: Color32::WHITE,
-    card_stroke: Color32::from_rgb(0xe3, 0xe3, 0xe8),
-    subtle: Color32::from_rgb(0xec, 0xec, 0xf0),
-    hover: Color32::from_rgb(0xe2, 0xe2, 0xe7),
-    text: Color32::from_rgb(0x1d, 0x1d, 0x1f),
-    muted: Color32::from_rgb(0x6e, 0x6e, 0x73),
-    accent: Color32::from_rgb(0x00, 0x7a, 0xff),
-    green: Color32::from_rgb(0x24, 0x8a, 0x3d),
-    orange: Color32::from_rgb(0xc9, 0x34, 0x00),
-    red: Color32::from_rgb(0xd7, 0x00, 0x15),
+    card_stroke: Color32::from_rgb(0xe1, 0xe6, 0xed),
+    subtle: Color32::from_rgb(0xed, 0xf1, 0xf5),
+    hover: Color32::from_rgb(0xe1, 0xe7, 0xee),
+    text: Color32::from_rgb(0x14, 0x20, 0x33),
+    muted: Color32::from_rgb(0x64, 0x72, 0x88),
+    accent: Color32::from_rgb(0x02, 0x84, 0xc7),
+    on_accent: Color32::WHITE,
+    green: Color32::from_rgb(0x1f, 0x8a, 0x4c),
+    orange: Color32::from_rgb(0xc2, 0x4e, 0x00),
+    red: Color32::from_rgb(0xd0, 0x2b, 0x2b),
 };
 
 const DARK: Palette = Palette {
-    window: Color32::from_rgb(0x1c, 0x1c, 0x1e),
-    card: Color32::from_rgb(0x2c, 0x2c, 0x2e),
-    card_stroke: Color32::from_rgb(0x3a, 0x3a, 0x3c),
-    subtle: Color32::from_rgb(0x3a, 0x3a, 0x3c),
-    hover: Color32::from_rgb(0x48, 0x48, 0x4a),
-    text: Color32::from_rgb(0xf5, 0xf5, 0xf7),
-    muted: Color32::from_rgb(0x98, 0x98, 0x9d),
-    accent: Color32::from_rgb(0x0a, 0x84, 0xff),
-    green: Color32::from_rgb(0x30, 0xd1, 0x58),
-    orange: Color32::from_rgb(0xff, 0x9f, 0x0a),
-    red: Color32::from_rgb(0xff, 0x45, 0x3a),
+    window: Color32::from_rgb(0x0f, 0x17, 0x24),
+    card: Color32::from_rgb(0x17, 0x22, 0x33),
+    card_stroke: Color32::from_rgb(0x24, 0x31, 0x47),
+    subtle: Color32::from_rgb(0x1f, 0x2b, 0x3e),
+    hover: Color32::from_rgb(0x2a, 0x38, 0x50),
+    text: Color32::from_rgb(0xe8, 0xee, 0xf6),
+    muted: Color32::from_rgb(0x8b, 0x9a, 0xb0),
+    accent: Color32::from_rgb(0x3f, 0xd3, 0xe8),
+    on_accent: Color32::from_rgb(0x0b, 0x1e, 0x33),
+    green: Color32::from_rgb(0x34, 0xd3, 0x7a),
+    orange: Color32::from_rgb(0xff, 0xa8, 0x3d),
+    red: Color32::from_rgb(0xff, 0x5c, 0x5c),
 };
+
+/// Colours of the app icon, used by the header banner and logo in both appearances.
+pub mod brand {
+    use egui::Color32;
+
+    pub const NAVY_TOP: Color32 = Color32::from_rgb(0x24, 0x43, 0x5e);
+    pub const NAVY_BOTTOM: Color32 = Color32::from_rgb(0x15, 0x26, 0x42);
+    pub const CYAN: Color32 = Color32::from_rgb(0x3f, 0xe6, 0xf5);
+}
 
 pub fn palette(ui: &egui::Ui) -> Palette {
     if ui.visuals().dark_mode {
@@ -72,6 +85,8 @@ pub fn apply(ctx: &egui::Context) {
             style.spacing.item_spacing = Vec2::new(8.0, 6.0);
             style.spacing.button_padding = Vec2::new(12.0, 6.0);
             style.spacing.interact_size.y = 26.0;
+            // Stop scrolling at the content edge instead of rubber-banding past it.
+            style.spacing.scroll.kinetic.rubber_band = false;
             style.text_styles = [
                 (TextStyle::Heading, FontId::proportional(17.0)),
                 (TextStyle::Body, FontId::proportional(14.0)),

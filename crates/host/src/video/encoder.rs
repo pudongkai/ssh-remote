@@ -40,7 +40,7 @@ pub struct OpenH264Encoder {
 }
 
 /// Target bitrate for the given bits per pixel per frame, within sane bounds.
-fn target_bitrate(width: u32, height: u32, fps: u32, bits_per_pixel: f64) -> u32 {
+pub fn target_bitrate(width: u32, height: u32, fps: u32, bits_per_pixel: f64) -> u32 {
     let bps = f64::from(width) * f64::from(height) * f64::from(fps) * bits_per_pixel;
     bps.clamp(500_000.0, 40_000_000.0) as u32
 }

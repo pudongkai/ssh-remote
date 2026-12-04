@@ -1,6 +1,7 @@
 //! The child process (ssh or `--command`) whose stdio carries the protocol.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -48,10 +49,12 @@ pub struct RemoteIo {
 }
 
 impl RemoteProcess {
-    pub fn spawn(program: &str, args: &[String]) -> Result<(RemoteProcess, RemoteIo)> {
+    /// Starts `program` with extra environment variables `env`.
+    pub fn spawn(program: &str, args: &[String], env: &[(String, OsString)]) -> Result<(RemoteProcess, RemoteIo)> {
         tracing::info!(program, ?args, "starting transport process");
         let mut child = Command::new(program)
             .args(args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -145,7 +148,7 @@ mod tests {
     #[test]
     fn collects_stderr_of_the_process() {
         let args = ["-c".to_string(), "echo one >&2; echo two >&2".to_string()];
-        let (process, io) = RemoteProcess::spawn("sh", &args).unwrap();
+        let (process, io) = RemoteProcess::spawn("sh", &args, &[]).unwrap();
         process.finish(Duration::from_secs(5));
         io.stderr_pump.join().unwrap();
         assert_eq!(process.stderr_tail().lines(), ["one", "two"]);

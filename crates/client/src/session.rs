@@ -99,12 +99,13 @@ impl Session {
     /// Spawns the transport process and the session thread.
     pub fn start(
         command: (String, Vec<String>),
+        env: &[(String, std::ffi::OsString)],
         hello: Hello,
         slot: Arc<FrameSlot>,
         clipboard: Box<dyn ClipboardSync>,
         sink: EventSink,
     ) -> Result<Session> {
-        let (process, io) = RemoteProcess::spawn(&command.0, &command.1)?;
+        let (process, io) = RemoteProcess::spawn(&command.0, &command.1, env)?;
         let (stop, stop_rx) = bounded(1);
         let (done_tx, done) = bounded(1);
         let connected = Arc::new(AtomicBool::new(false));
@@ -378,7 +379,7 @@ mod tests {
             let _ = tx.send(e);
         });
         let command = (program.to_string(), args.iter().map(|a| a.to_string()).collect());
-        let session = Session::start(command, Hello::new(0, sshr_proto::Quality::default(), 0), Arc::default(), Box::new(NoClipboard), sink).unwrap();
+        let session = Session::start(command, &[], Hello::new(0, sshr_proto::Quality::default(), 0), Arc::default(), Box::new(NoClipboard), sink).unwrap();
         (session, rx)
     }
 

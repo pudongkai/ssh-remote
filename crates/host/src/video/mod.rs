@@ -8,7 +8,7 @@ mod pipeline;
 mod size;
 mod slot;
 
-pub use encoder::{openh264_factory, EncodedFrame, EncoderFactory, OpenH264Encoder, VideoEncoder};
+pub use encoder::{openh264_factory, target_bitrate, EncodedFrame, EncoderFactory, OpenH264Encoder, VideoEncoder};
 pub use fake_source::FakeSource;
 pub use frame::{nv12_to_i420, yuv420_len, PixelFormat, RawFrame};
 pub use pipeline::{spawn_encoder, EncoderHandle, KEYFRAME_INTERVAL};

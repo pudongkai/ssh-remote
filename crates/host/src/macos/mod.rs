@@ -1,11 +1,14 @@
 //! Native macOS platform: ScreenCaptureKit capture, CGEvent input injection,
-//! TCC permission queries and requests, NSPasteboard clipboard sync.
+//! VideoToolbox encoding, TCC permission queries and requests, NSPasteboard
+//! clipboard sync.
 
 mod capture;
+mod frame_info;
 mod input;
 mod input_state;
 pub mod permissions;
 mod pixel_buffer;
+mod vt_encoder;
 
 use anyhow::{anyhow, Result};
 use core_graphics::display::CGDisplay;
@@ -13,6 +16,7 @@ use sshr_clipboard::{ClipboardSync, NativeClipboard};
 use sshr_proto::{DisplayInfo, Permissions};
 
 use crate::platform::{FrameSource, InputInjector, Platform, SelectedDisplay};
+use crate::video::EncoderFactory;
 
 pub use capture::ScreenCaptureSource;
 pub use input::MacInjector;
@@ -59,5 +63,9 @@ impl Platform for MacPlatform {
 
     fn clipboard(&self) -> Box<dyn ClipboardSync> {
         Box::new(NativeClipboard::from_env())
+    }
+
+    fn encoder_factory(&self, bits_per_pixel: f64) -> EncoderFactory {
+        vt_encoder::videotoolbox_factory(bits_per_pixel)
     }
 }

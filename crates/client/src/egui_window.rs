@@ -4,22 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use egui::{FontData, FontDefinitions, FontFamily, FontTweak, ViewportId};
+use egui::ViewportId;
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
-
-/// System fonts with Chinese glyphs, tried in order (egui's own fonts have
-/// none): path, index of the regular face and of the bold face in the collection.
-/// These faces sit high in egui's line box; `CJK_Y_OFFSET` moves them down
-/// by that fraction of the font size so text centres in buttons and fields.
-const CJK_FONTS: [(&str, u32, Option<u32>); 2] = [
-    ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0, Some(2)),
-    ("/System/Library/Fonts/STHeiti Medium.ttc", 1, None),
-];
-const CJK_Y_OFFSET: f32 = 0.16;
 
 pub struct EguiWindow {
     window: Arc<Window>,
@@ -43,7 +33,7 @@ impl EguiWindow {
         let gpu = Gpu::new(window.clone())?;
         let renderer = Renderer::new(&gpu.device, gpu.config.format, RendererOptions::default());
         let ctx = egui::Context::default();
-        install_cjk_font(&ctx);
+        crate::fonts::install(&ctx);
         let max_texture = gpu.device.limits().max_texture_dimension_2d as usize;
         let theme = window.theme();
         let state = egui_winit::State::new(ctx.clone(), ViewportId::ROOT, &window, None, theme, Some(max_texture));
@@ -162,30 +152,4 @@ impl Gpu {
         self.queue.submit(extra.into_iter().chain([encoder.finish()]));
         self.queue.present(texture);
     }
-}
-
-/// Makes the first available system CJK font the main font, so Chinese and
-/// Latin text match, and registers its bold face as the `theme::BOLD` family.
-fn install_cjk_font(ctx: &egui::Context) {
-    let found = CJK_FONTS.iter().find_map(|&(path, regular, bold)| Some((path, std::fs::read(path).ok()?, regular, bold)));
-    let Some((path, bytes, regular, bold)) = found else {
-        tracing::warn!("no CJK system font found; Chinese text will not render");
-        return;
-    };
-    let mut fonts = FontDefinitions::default();
-    let tweak = FontTweak { y_offset_factor: CJK_Y_OFFSET, ..FontTweak::default() };
-    let face = |index| FontData { index, tweak: tweak.clone(), ..FontData::from_owned(bytes.clone()) };
-    fonts.font_data.insert("cjk".into(), Arc::new(face(regular)));
-    // egui's fonts stay as fallbacks for symbols the system font lacks.
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().insert(0, "cjk".into());
-    }
-    if let Some(bold) = bold {
-        fonts.font_data.insert("cjk-bold".into(), Arc::new(face(bold)));
-        let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-        let family = std::iter::once("cjk-bold".to_string()).chain(fallback).collect();
-        fonts.families.insert(FontFamily::Name(crate::theme::BOLD.into()), family);
-    }
-    ctx.set_fonts(fonts);
-    tracing::debug!(path, "CJK font loaded");
 }

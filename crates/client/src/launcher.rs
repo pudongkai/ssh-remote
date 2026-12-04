@@ -54,9 +54,8 @@ pub fn failure_message(target: &str, outcome: &Outcome) -> String {
         text.push_str(&outcome.stderr.join("\n"));
     }
     text.push_str(
-        "\n\n请确认：能用密钥免密码登录（终端里 ssh 目标 不需要输入密码），\
-         首次连接的主机已在终端里 ssh 一次并确认 host key，\
-         被控端已安装 SSHRemote.app，并在它的主界面里启用过被控。",
+        "\n\n请确认：目标地址正确、网络能连通，\
+         被控端开启了远程登录（SSH），已安装 SSHRemote.app，并在它的主界面里启用过被控。",
     );
     text
 }

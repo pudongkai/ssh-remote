@@ -67,6 +67,8 @@ mod native {
         /// running event loop, since the menu bar belongs to NSApp.
         pub fn install(on_action: impl Fn(MenuAction) + Send + Sync + 'static) -> Result<Self> {
             let app = Submenu::new("SSH Remote", true);
+            app.append(&MenuItem::new(concat!("版本 ", env!("CARGO_PKG_VERSION")), false, None))?;
+            app.append(&PredefinedMenuItem::separator())?;
             // No key equivalents anywhere: shortcuts such as Cmd+Q go to the remote.
             app.append(&MenuItem::with_id(QUIT_ID, "退出 SSH Remote", true, None))?;
             let quality: Vec<_> = Quality::ALL

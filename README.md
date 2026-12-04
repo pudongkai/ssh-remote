@@ -35,7 +35,7 @@ sshd 拉起的进程不在图形会话里，也拿不到屏幕录制、辅助功
 
 从 Finder 打开 `SSHRemote.app` 会显示主界面，分三块：
 
-- **连接其他 Mac**：输入 ssh 目标后点“连接”，或点“最近连接”里的主机；画面在另一个窗口显示，主界面显示连接状态和“断开”按钮，连接失败的原因（含 ssh 最后几行输出）也显示在这里。
+- **连接其他 Mac**：输入 ssh 目标后点“连接”，或点“最近连接”里的主机；用密码登录的主机在密码框里填密码，勾选“记住密码”会在登录成功后存到钥匙串；画面在另一个窗口显示，主界面显示连接状态和“断开”按钮，连接失败的原因（含 ssh 最后几行输出）也显示在这里。
 - **默认画质与帧率**：新连接使用的画质（标准 / 高清 / 原画）和帧率（15 / 30 / 60 fps），会记住；连接中可在菜单栏“设置”里临时切换。
 - **本机被控**：显示后台服务是否运行、录屏与系统录音 / 辅助功能权限、远程登录（SSH）是否开启，缺什么就有“打开系统设置”链接；“启用被控”安装并启动服务，“停止被控”移除服务。
 
@@ -84,10 +84,12 @@ cat ~/Library/Logs/sshr-host.launchd.log          # 启动失败、崩溃时的�
 
 把 `SSHRemote.app` 拖进“应用程序”，打开后在主界面输入被控端的 `user@host`（或 `~/.ssh/config` 里的 Host 别名）连接，最近连接过的主机会列在下面。连接失败时主界面显示原因和 ssh 最后几行输出。
 
-从 Finder 打开时没有终端可以输入密码或确认 host key，所以 ssh 以 `BatchMode=yes` 运行：
+从 Finder 打开时没有终端，ssh 的提问由 app 回答（`SSH_ASKPASS`）：
 
-- 需要能用 ssh 密钥或 ssh-agent 免密码登录被控端（`ssh user@host true` 不用输入密码）；
-- 首次连接的主机，先在终端执行一次 `ssh user@host`，确认 host key。
+- 密钥或 ssh-agent 能登录的主机不用填密码；需要密码时，填在主界面的密码框里。没填密码而主机要求密码、或密码不对，主界面会提示并把光标放到密码框。
+- 勾选“记住密码”时，登录成功后密码按主机存到登录钥匙串（项目名 `SSH Remote (ssh password)`），点“最近连接”会自动使用；密码被拒绝时自动删除，从最近连接里移除主机时一起删除。
+- 首次连接的主机会弹窗显示主机指纹，点“信任并连接”后写入 `~/.ssh/known_hosts`，和终端里回答 yes 一样。
+- 密码不经过命令行参数或环境变量：app 在一个只有当前用户能访问的临时目录里开 Unix socket，ssh 调起的 `sshr` 通过它取回答，连接结束后删除。
 
 命令行用法（可以加到 PATH 或建别名）：
 
@@ -155,7 +157,7 @@ scripts/install-client.sh            # cargo install 到 ~/.cargo/bin（加 --ro
 被控端 `/Applications` 和 `~/Applications` 下都没有 `SSHRemote.app`。装在别处时用 `--remote-cmd '<路径>/SSHRemote.app/Contents/MacOS/sshr host'`。
 
 **控制端 app 提示 `Permission denied` 或 `Host key verification failed`**
-从 Finder 打开时 ssh 不能询问密码或 host key。配置密钥登录（`ssh-copy-id user@host`）或 ssh-agent，首次连接先在终端 `ssh user@host` 确认 host key。
+`Permission denied`：在主界面的密码框里填密码再连接，或配置密钥登录（`ssh-copy-id user@host`）。`Host key verification failed`：首次连接的弹窗里没有点“信任并连接”；如果是被控端重装过系统导致指纹变了，ssh 会直接拒绝，确认无误后用 `ssh-keygen -R <host>` 删掉旧指纹再连。
 
 **提示连接不上服务 / socket 不存在**
 被控端服务没在运行：`launchctl print gui/$(id -u)/com.sshr.host` 查看状态，看 `~/Library/Logs/sshr-host.launchd.log`。服务只在用户登录图形界面后运行，被控 Mac 停在登录窗口时无法连接；重启或注销后服务不会自动启动，需要在被控 Mac 上再次打开 `SSHRemote.app` 点“启用被控”。

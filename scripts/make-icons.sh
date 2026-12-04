@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates packaging/icons/{Host,Client}.icns from scripts/make-icons.swift.
+# Regenerates packaging/icons/Client.icns from scripts/make-icons.swift.
 # The .icns files are checked in, so builds don't need to run this.
 set -euo pipefail
 
@@ -10,9 +10,9 @@ trap 'rm -rf "$TMP"' EXIT
 
 # Every size/scale pair iconutil expects in an .iconset.
 make_icns() {
-    local kind="$1" name="$2"
-    local master="$TMP/$kind.png" set="$TMP/$name.iconset"
-    swift "$ROOT/scripts/make-icons.swift" "$kind" "$master"
+    local name="$1"
+    local master="$TMP/$name.png" set="$TMP/$name.iconset"
+    swift "$ROOT/scripts/make-icons.swift" "$master"
     mkdir -p "$set"
     for px in 16 32 128 256 512; do
         sips -z "$px" "$px" "$master" --out "$set/icon_${px}x${px}.png" >/dev/null
@@ -24,5 +24,4 @@ make_icns() {
 }
 
 mkdir -p "$OUT"
-make_icns host Host
-make_icns client Client
+make_icns Client

@@ -18,6 +18,11 @@ pub const KEYFRAME_INTERVAL: Duration = Duration::from_secs(10);
 /// How long one wait blocks before re-checking for shutdown.
 const POLL: Duration = Duration::from_millis(200);
 
+/// Minimum spacing between encodes when only a small area changed, so
+/// spinners and blinking carets do not cost a full encode at the capture rate.
+/// The first change after a quiet period is still encoded at once.
+pub const MINOR_CHANGE_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Handle to the encoder thread.
 pub struct EncoderHandle {
     slot: Arc<FrameSlot>,
@@ -58,6 +63,7 @@ pub fn spawn_encoder(slot: Arc<FrameSlot>, queue: SendQueue, fps: u32, factory: 
         keyframe_requested: keyframe_requested.clone(),
         encoder: None,
         last_keyframe: None,
+        last_encode: None,
         last_frame: None,
         last_skipped: false,
         seq: 0,
@@ -80,6 +86,7 @@ struct EncodeLoop {
     /// Current encoder and the resolution it was built for.
     encoder: Option<(Box<dyn VideoEncoder>, u32, u32)>,
     last_keyframe: Option<Instant>,
+    last_encode: Option<Instant>,
     /// Most recent frame handed to the encoder. Capture only delivers frames
     /// on change, so a static screen needs this to finish a skipped frame or
     /// to emit a keyframe.
@@ -104,7 +111,10 @@ impl EncodeLoop {
                 Ok(true) => {}
             }
             let frame = match self.slot.take_timeout(self.retry_after) {
-                SlotWait::Frame(frame) => frame,
+                SlotWait::Frame(frame) => match self.hold_minor_change(frame) {
+                    Some(frame) => frame,
+                    None => break,
+                },
                 SlotWait::Timeout => match self.retry_frame() {
                     Some(frame) => frame,
                     None => continue,
@@ -116,6 +126,25 @@ impl EncodeLoop {
             }
         }
         tracing::debug!(frames = self.seq, "encoder thread finished");
+    }
+
+    /// Delays a minor change until `MINOR_CHANGE_INTERVAL` after the previous
+    /// encode. A frame arriving meanwhile replaces it, and ends the wait if it
+    /// is a major change. None when the slot closes.
+    fn hold_minor_change(&mut self, mut frame: RawFrame) -> Option<RawFrame> {
+        let Some(last) = self.last_encode else { return Some(frame) };
+        while frame.minor_change {
+            let left = (last + MINOR_CHANGE_INTERVAL).saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self.slot.take_timeout(left) {
+                SlotWait::Frame(newer) => frame = newer,
+                SlotWait::Timeout => break,
+                SlotWait::Closed => return None,
+            }
+        }
+        Some(frame)
     }
 
     /// The previous frame again, if it was skipped or a keyframe is pending.
@@ -137,6 +166,7 @@ impl EncodeLoop {
         let force = self.keyframe_pending();
         self.keyframe_requested.store(false, Ordering::Relaxed);
         let (encoder, _, _) = self.encoder.as_mut().expect("encoder just ensured");
+        self.last_encode = Some(Instant::now());
         let result = encoder.encode(&frame, force);
         if force && !matches!(result, Ok(Some(ref e)) if e.keyframe) {
             // Keep the request pending until a keyframe is actually emitted.
@@ -273,6 +303,36 @@ mod tests {
         let mut data = vec![0; crate::video::yuv420_len(4, 2)];
         data[0] = mark;
         RawFrame::new(4, 2, PixelFormat::I420, data, 0).unwrap()
+    }
+
+    fn minor(mark: u8) -> RawFrame {
+        RawFrame { minor_change: true, ..marked(mark) }
+    }
+
+    #[test]
+    fn minor_changes_are_spaced_but_major_ones_are_not() {
+        let factory: EncoderFactory = Box::new(|_, _, _| Ok(Box::new(Scripted(Arc::default())) as _));
+        let slot = Arc::new(FrameSlot::new());
+        let (queue, rx) = send_queue();
+        let handle = spawn_encoder(slot.clone(), queue, 100, factory);
+
+        slot.put(marked(1));
+        assert_eq!(next_video(&rx).data, vec![1]);
+        let start = Instant::now();
+        slot.put(minor(2));
+        std::thread::sleep(Duration::from_millis(20));
+        // Replaces the held frame; only the newest minor change is sent.
+        slot.put(minor(3));
+        assert_eq!(next_video(&rx).data, vec![3]);
+        assert!(start.elapsed() >= MINOR_CHANGE_INTERVAL - Duration::from_millis(5), "sent after {:?}", start.elapsed());
+
+        let start = Instant::now();
+        slot.put(minor(4));
+        std::thread::sleep(Duration::from_millis(10));
+        slot.put(marked(5));
+        assert_eq!(next_video(&rx).data, vec![5]);
+        assert!(start.elapsed() < MINOR_CHANGE_INTERVAL, "major change held for {:?}", start.elapsed());
+        drop(handle);
     }
 
     #[test]

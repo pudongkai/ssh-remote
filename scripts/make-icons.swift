@@ -1,15 +1,10 @@
-// Draws the 1024x1024 app icon masters: a white monitor on a rounded-square
-// gradient. The host icon shows a terminal prompt, the client icon a cursor.
-// Usage: swift make-icons.swift <host|client> <output.png>
+// Draws the 1024x1024 app icon master: two glowing white nodes joined by a
+// dashed cyan S-curve (two Macs linked over SSH) on a deep navy rounded square.
+// Usage: swift make-icons.swift <output.png>
 import AppKit
 import CoreGraphics
 
 let size: CGFloat = 1024
-
-struct Palette {
-    let top: CGColor
-    let bottom: CGColor
-}
 
 func rgb(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
     CGColor(
@@ -18,6 +13,8 @@ func rgb(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
         blue: CGFloat(hex & 0xFF) / 255,
         alpha: alpha)
 }
+
+let cyan = rgb(0x3FE6F5)
 
 // Top-left origin so the shapes below read like screen coordinates.
 func makeContext() -> CGContext {
@@ -30,87 +27,90 @@ func makeContext() -> CGContext {
     return ctx
 }
 
+func linearGradient(_ colors: [CGColor], _ locations: [CGFloat]) -> CGGradient {
+    CGGradient(
+        colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors as CFArray,
+        locations: locations)!
+}
+
 // Rounded-square body with the inset and corner radius of the macOS icon grid.
-func drawBackground(_ ctx: CGContext, _ palette: Palette) {
-    let body = CGRect(x: 100, y: 100, width: 824, height: 824)
-    let path = CGPath(roundedRect: body, cornerWidth: 185, cornerHeight: 185, transform: nil)
+let body = CGRect(x: 100, y: 100, width: 824, height: 824)
+let bodyPath = CGPath(roundedRect: body, cornerWidth: 185, cornerHeight: 185, transform: nil)
+
+func drawBackground(_ ctx: CGContext) {
     ctx.saveGState()
     ctx.setShadow(offset: CGSize(width: 0, height: 12), blur: 28, color: rgb(0x000000, 0.35))
-    ctx.addPath(path)
-    ctx.setFillColor(palette.bottom)
+    ctx.addPath(bodyPath)
+    ctx.setFillColor(rgb(0x182A47))
     ctx.fillPath()
     ctx.restoreGState()
 
     ctx.saveGState()
-    ctx.addPath(path)
+    ctx.addPath(bodyPath)
     ctx.clip()
-    let gradient = CGGradient(
-        colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
-        colors: [palette.top, palette.bottom] as CFArray, locations: [0, 1])!
     ctx.drawLinearGradient(
-        gradient, start: CGPoint(x: 0, y: body.minY), end: CGPoint(x: 0, y: body.maxY), options: [])
+        linearGradient([rgb(0x22405A), rgb(0x1C3350), rgb(0x152642)], [0, 0.5, 1]),
+        start: CGPoint(x: 0, y: body.minY), end: CGPoint(x: 0, y: body.maxY), options: [])
+    // Faint cyan glow behind the link so the centre of the icon lifts a little.
+    ctx.drawRadialGradient(
+        linearGradient([rgb(0x3FE6F5, 0.10), rgb(0x3FE6F5, 0)], [0, 1]),
+        startCenter: CGPoint(x: 512, y: 512), startRadius: 0,
+        endCenter: CGPoint(x: 512, y: 512), endRadius: 420, options: [])
     ctx.restoreGState()
-}
 
-let screen = CGRect(x: 252, y: 286, width: 520, height: 350)
-
-func drawMonitor(_ ctx: CGContext) {
-    let white = rgb(0xFFFFFF)
-    let frame = CGPath(roundedRect: screen, cornerWidth: 40, cornerHeight: 40, transform: nil)
-    ctx.addPath(frame)
-    ctx.setFillColor(rgb(0xFFFFFF, 0.14))
-    ctx.fillPath()
-    ctx.addPath(frame)
-    ctx.setStrokeColor(white)
-    ctx.setLineWidth(34)
-    ctx.strokePath()
-
-    ctx.setFillColor(white)
-    ctx.fill(CGRect(x: 482, y: screen.maxY + 17, width: 60, height: 70))
-    let base = CGRect(x: 382, y: screen.maxY + 82, width: 260, height: 34)
-    ctx.addPath(CGPath(roundedRect: base, cornerWidth: 17, cornerHeight: 17, transform: nil))
-    ctx.fillPath()
-}
-
-// ">_" prompt: the host side is reached over ssh.
-func drawPrompt(_ ctx: CGContext) {
-    ctx.setStrokeColor(rgb(0xFFFFFF))
-    ctx.setLineWidth(40)
-    ctx.setLineCap(.round)
-    ctx.setLineJoin(.round)
-    ctx.move(to: CGPoint(x: 372, y: 395))
-    ctx.addLine(to: CGPoint(x: 452, y: 461))
-    ctx.addLine(to: CGPoint(x: 372, y: 527))
-    ctx.strokePath()
-    ctx.move(to: CGPoint(x: 502, y: 527))
-    ctx.addLine(to: CGPoint(x: 632, y: 527))
-    ctx.strokePath()
-}
-
-// Mouse pointer overlapping the screen's lower-right corner: the controlling side.
-func drawCursor(_ ctx: CGContext) {
-    let points: [CGPoint] = [
-        CGPoint(x: 0, y: 0), CGPoint(x: 0, y: 300), CGPoint(x: 72, y: 232),
-        CGPoint(x: 122, y: 344), CGPoint(x: 176, y: 320), CGPoint(x: 126, y: 210),
-        CGPoint(x: 222, y: 210),
-    ]
-    let origin = CGPoint(x: 548, y: 380)
-    let scale: CGFloat = 0.72
-    let path = CGMutablePath()
-    path.addLines(
-        between: points.map { CGPoint(x: $0.x * scale + origin.x, y: $0.y * scale + origin.y) })
-    path.closeSubpath()
+    // Hairline rim, brighter at the top, like light catching the edge.
     ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: 10), blur: 20, color: rgb(0x000000, 0.35))
-    ctx.addPath(path)
-    ctx.setFillColor(rgb(0xFFFFFF))
-    ctx.fillPath()
+    ctx.addPath(bodyPath)
+    ctx.setLineWidth(4)
+    ctx.replacePathWithStrokedPath()
+    ctx.clip()
+    ctx.drawLinearGradient(
+        linearGradient([rgb(0xFFFFFF, 0.18), rgb(0xFFFFFF, 0.02)], [0, 1]),
+        start: CGPoint(x: 0, y: body.minY), end: CGPoint(x: 0, y: body.maxY), options: [])
     ctx.restoreGState()
+}
+
+let left = CGPoint(x: 300, y: 690)
+let right = CGPoint(x: 724, y: 366)
+let nodeRadius: CGFloat = 80
+
+// Dashed S-curve between the node centres; the nodes drawn on top hide its ends.
+func drawLink(_ ctx: CGContext) {
+    let path = CGMutablePath()
+    path.move(to: left)
+    path.addCurve(
+        to: right,
+        control1: CGPoint(x: left.x + 250, y: left.y - 10),
+        control2: CGPoint(x: right.x - 250, y: right.y + 10))
+    ctx.saveGState()
+    ctx.setShadow(offset: .zero, blur: 22, color: rgb(0x3FE6F5, 0.85))
     ctx.addPath(path)
-    ctx.setStrokeColor(rgb(0x1E293B))
-    ctx.setLineWidth(18)
-    ctx.setLineJoin(.round)
+    ctx.setStrokeColor(cyan)
+    ctx.setLineWidth(17)
+    ctx.setLineCap(.round)
+    ctx.setLineDash(phase: 8, lengths: [30, 28])
     ctx.strokePath()
+    ctx.restoreGState()
+}
+
+func drawNode(_ ctx: CGContext, _ center: CGPoint) {
+    let rect = CGRect(
+        x: center.x - nodeRadius, y: center.y - nodeRadius, width: nodeRadius * 2,
+        height: nodeRadius * 2)
+    ctx.saveGState()
+    ctx.setShadow(offset: .zero, blur: 36, color: rgb(0x3FE6F5, 0.9))
+    ctx.setFillColor(rgb(0xFFFFFF))
+    ctx.fillEllipse(in: rect)
+    ctx.restoreGState()
+
+    // Very soft top-to-bottom shading keeps the white disc from looking flat.
+    ctx.saveGState()
+    ctx.addEllipse(in: rect)
+    ctx.clip()
+    ctx.drawLinearGradient(
+        linearGradient([rgb(0xFFFFFF), rgb(0xE6F7FB)], [0, 1]),
+        start: CGPoint(x: 0, y: rect.minY), end: CGPoint(x: 0, y: rect.maxY), options: [])
+    ctx.restoreGState()
 }
 
 func writePNG(_ ctx: CGContext, to path: String) throws {
@@ -122,17 +122,13 @@ func writePNG(_ ctx: CGContext, to path: String) throws {
 }
 
 let args = CommandLine.arguments
-guard args.count == 3, ["host", "client"].contains(args[1]) else {
-    FileHandle.standardError.write("usage: make-icons.swift <host|client> <output.png>\n".data(using: .utf8)!)
+guard args.count == 2 else {
+    FileHandle.standardError.write("usage: make-icons.swift <output.png>\n".data(using: .utf8)!)
     exit(2)
 }
-let isHost = args[1] == "host"
 let ctx = makeContext()
-drawBackground(
-    ctx,
-    isHost
-        ? Palette(top: rgb(0x2DD4BF), bottom: rgb(0x0F5E6E))
-        : Palette(top: rgb(0x60A5FA), bottom: rgb(0x1E3A8A)))
-drawMonitor(ctx)
-if isHost { drawPrompt(ctx) } else { drawCursor(ctx) }
-try writePNG(ctx, to: args[2])
+drawBackground(ctx)
+drawLink(ctx)
+drawNode(ctx, left)
+drawNode(ctx, right)
+try writePNG(ctx, to: args[1])

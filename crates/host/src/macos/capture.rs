@@ -16,11 +16,12 @@ use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as FORMAT_420V;
 use objc2_foundation::{NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
+    SCContentFilter, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
     SCStreamOutputType,
 };
 use sshr_proto::time::now_us;
 
+use super::frame_info::frame_info;
 use super::{permissions, pixel_buffer};
 use crate::platform::{CaptureConfig, CaptureHandle, FrameSource};
 use crate::video::{output_size, FrameSlot};
@@ -241,11 +242,19 @@ impl StreamOutput {
             std::thread::spawn(move || ctl.stop());
             return;
         }
-        // Idle frames (no screen change) carry no image buffer.
+        // Only complete frames carry new content; idle, blank and other
+        // status frames repeat or lack a picture.
+        let info = frame_info(sample);
+        if info.as_ref().is_some_and(|info| info.status != SCFrameStatus::Complete) {
+            return;
+        }
         // SAFETY: valid sample buffer for the duration of the callback.
         let Some(image) = (unsafe { sample.image_buffer() }) else { return };
         match pixel_buffer::to_nv12_frame(&image, now_us()) {
-            Ok(frame) => state.slot.put(frame),
+            Ok(mut frame) => {
+                frame.minor_change = info.is_some_and(|info| info.is_minor_change(frame.width, frame.height));
+                state.slot.put(frame);
+            }
             Err(pixel_buffer::Error::Format(code)) => {
                 if !state.format_warned.swap(true, Ordering::Relaxed) {
                     tracing::error!(format = %pixel_buffer::fourcc(code), "unexpected capture pixel format");

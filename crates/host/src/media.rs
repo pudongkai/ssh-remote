@@ -8,7 +8,7 @@ use sshr_proto::{DisplayInfo, Hello, Message, Quality, SendQueue};
 use sshr_clipboard::ClipboardSync;
 
 use crate::platform::{CaptureConfig, CaptureHandle, InputEvent, InputInjector, Platform, SelectedDisplay};
-use crate::video::{openh264_factory, spawn_encoder, EncoderHandle, FrameSlot};
+use crate::video::{spawn_encoder, EncoderHandle, FrameSlot};
 
 pub const DEFAULT_FPS: u32 = 30;
 pub const MAX_FPS: u32 = 60;
@@ -21,7 +21,8 @@ pub struct Preset {
     pub bits_per_pixel: f64,
 }
 
-/// `Original` stops at 4096 wide, the largest frame openh264 encodes.
+/// `Original` stops at 4096 wide; `output_size` also keeps every frame within
+/// H.264's largest frame size.
 pub fn preset(quality: Quality) -> Preset {
     match quality {
         Quality::Standard => Preset { max_width: 1920, bits_per_pixel: 0.1 },
@@ -111,7 +112,7 @@ impl Media {
         let config = capture_config(params.display.clone(), params.quality, params.fps);
         let quality = params.quality;
         let slot = Arc::new(FrameSlot::new());
-        let encoder = spawn_encoder(slot.clone(), queue.clone(), config.fps, openh264_factory(preset(quality).bits_per_pixel));
+        let encoder = spawn_encoder(slot.clone(), queue.clone(), config.fps, platform.encoder_factory(preset(quality).bits_per_pixel));
         match platform.frame_source().and_then(|source| source.start(&config, slot)) {
             Ok(capture) => {
                 tracing::info!(display = config.display.index, ?quality, max_width = config.max_width, fps = config.fps, "video started");
