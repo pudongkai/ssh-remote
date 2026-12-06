@@ -79,6 +79,11 @@ pub trait Platform: Send + Sync {
     fn input_injector(&self, display: &SelectedDisplay) -> Result<Box<dyn InputInjector>>;
     fn clipboard(&self) -> Box<dyn ClipboardSync>;
 
+    /// Wakes the displays and keeps them awake until the returned guard drops.
+    fn keep_display_awake(&self) -> Box<dyn Send> {
+        Box::new(())
+    }
+
     /// Encoders for video at `bits_per_pixel` per pixel per frame.
     fn encoder_factory(&self, bits_per_pixel: f64) -> EncoderFactory {
         openh264_factory(bits_per_pixel)

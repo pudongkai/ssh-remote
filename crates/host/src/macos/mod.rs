@@ -8,6 +8,7 @@ mod input;
 mod input_state;
 pub mod permissions;
 mod pixel_buffer;
+mod power;
 mod vt_encoder;
 
 use anyhow::{anyhow, Result};
@@ -63,6 +64,10 @@ impl Platform for MacPlatform {
 
     fn clipboard(&self) -> Box<dyn ClipboardSync> {
         Box::new(NativeClipboard::from_env())
+    }
+
+    fn keep_display_awake(&self) -> Box<dyn Send> {
+        Box::new(power::keep_display_awake())
     }
 
     fn encoder_factory(&self, bits_per_pixel: f64) -> EncoderFactory {

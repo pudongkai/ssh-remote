@@ -102,6 +102,8 @@ fn drive(conn: &Connection, platform: &dyn Platform, stop: &Receiver<String>, on
         ));
     }
     on_hello();
+    // A sleeping display is missing from the list; wake it before listing.
+    let _awake = platform.keep_display_awake();
     let displays = platform.displays().unwrap_or_else(|e| {
         tracing::warn!(error = %e, "cannot list displays");
         Vec::new()
