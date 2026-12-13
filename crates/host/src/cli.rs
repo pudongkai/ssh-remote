@@ -75,13 +75,13 @@ fn run(command: Command, service_prefix: &[&str]) -> Result<()> {
                 // The service's own TCC state can differ from what `check` reports in a terminal.
                 let perms = platform.permissions();
                 tracing::info!(screen = perms.screen, accessibility = perms.accessibility, "permissions at startup");
-                server::serve_socket(&server::socket_path()?, platform)
+                server::serve_socket(&server::endpoint()?, platform)
             }
         }
         Command::Bridge => {
             // stderr travels back over ssh; keep it quiet unless something is wrong.
             logging::init_stderr("warn");
-            bridge::run_bridge(&server::socket_path()?)
+            bridge::run_bridge(&server::endpoint()?)
         }
         Command::Check => {
             logging::init_stderr("warn");

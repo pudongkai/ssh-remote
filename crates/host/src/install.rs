@@ -49,7 +49,7 @@ impl Layout {
             plist: home.join(format!("Library/Application Support/sshr/{LABEL}.plist")),
             login_plist: home.join(format!("Library/LaunchAgents/{LABEL}.plist")),
             log_dir: home.join("Library/Logs"),
-            socket: server::socket_path()?,
+            socket: server::endpoint()?.path().to_path_buf(),
         })
     }
 }

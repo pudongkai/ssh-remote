@@ -2698,12 +2698,15 @@ name = "sshr-proto"
 version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
+ "libc",
  "postcard",
  "serde",
  "serde_bytes",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
+ "windows",
 ]
 
 [[package]]

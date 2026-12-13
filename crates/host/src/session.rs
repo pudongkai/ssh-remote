@@ -2,12 +2,11 @@
 //! leaves, goes idle, or the server replaces the session.
 
 use std::io::{Read, Write};
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sshr_proto::crossbeam_channel::{select, Receiver};
+use sshr_proto::local_ipc::LocalStream;
 use sshr_proto::{
     write_magic, Connection, FrameReader, Hello, HelloAck, Message, ShutdownWrite, IDLE_TIMEOUT, PROTO_VERSION,
 };
@@ -22,9 +21,9 @@ const JOIN_GRACE: Duration = Duration::from_secs(2);
 pub struct Transport<R, W> {
     pub reader: R,
     pub writer: W,
-    /// For socket sessions: a clone of the socket, shut down during teardown so
-    /// a blocked reader thread returns. `None` for stdio.
-    pub socket: Option<UnixStream>,
+    /// For local-channel sessions: a clone of the connection, shut down during
+    /// teardown so a blocked reader thread returns. `None` for stdio.
+    pub socket: Option<LocalStream>,
 }
 
 /// Why a session ended; decides what (if anything) is sent to the peer last.
@@ -180,16 +179,16 @@ fn peer_end(msg: Message) -> Option<End> {
 
 /// Lets the writer drain (farewell included), stops the reader, and waits for
 /// both threads without hanging on a peer that never closes.
-fn shutdown(conn: Connection, socket: Option<&UnixStream>) {
+fn shutdown(conn: Connection, socket: Option<&LocalStream>) {
     conn.queue.close();
     // Only the read side: the writer may still be flushing queued messages.
     if let Some(sock) = socket {
-        let _ = sock.shutdown(Shutdown::Read);
+        let _ = sock.shutdown_read();
     }
     let joined = conn.join_timeout(JOIN_GRACE).or_else(|pending| match socket {
         Some(sock) => {
-            tracing::warn!("peer not draining, closing socket");
-            let _ = sock.shutdown(Shutdown::Both);
+            tracing::warn!("peer not draining, closing connection");
+            let _ = sock.shutdown();
             pending.wait(JOIN_GRACE).ok_or(())
         }
         None => Err(()),

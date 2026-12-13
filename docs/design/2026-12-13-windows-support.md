@@ -570,10 +570,17 @@ Windows 没有全局菜单栏，muda 在 Windows 上是把菜单栏挂到某个�
     - `cli.rs:67`：非 macOS 下 `service_prefix` 未使用（警告，clippy 下会变成错误）→ 阶段 6。
   - `sshr-client` 依赖 `sshr-host` 的 lib，编译在 host 处中止，自身错误还看不到。按源码检查预计会出错的地方：`keychain.rs`（无条件使用 `security_framework`）、`askpass.rs`（`std::os::unix::{fs,net}`）；`fonts.rs`、`prefs.rs` 能编译但路径写死为 macOS → 阶段 2、3、5 处理。`aspect`、`menu`、`reopen`、`host_service` 已有非 macOS 分支。
 
-### 阶段 2：本机中转模块 local_ipc  状态：未开始
+### 阶段 2：本机中转模块 local_ipc  状态：已完成
 - 目标：把 Unix socket 相关代码收进 `sshr_proto::local_ipc`，加上 Windows 命名管道实现；host 的 serve/bridge/session 和 client 的 askpass 改用它。
 - 改动文件：`crates/proto/src/local_ipc/{mod,unix,windows}.rs`（新）、`proto/src/transport.rs`、`proto/Cargo.toml`；`crates/host/src/{server,bridge,session}.rs`、`host/tests/e2e.rs`；`crates/client/src/askpass.rs`。
 - 完成标准：macOS 上原 `server.rs` 的权限/残留 socket/对端 uid 测试迁移后全部通过，e2e 的 socket + bridge 握手与会话替换通过，askpass 单测通过（长度前缀）；`pipe_name_for` 等纯函数单测通过；`scripts/check-windows.sh -p sshr-proto` 通过，`cargo xwin test -p sshr-proto --no-run --target x86_64-pc-windows-msvc` 能编译 Windows 管道测试。【真机】`cargo test -p sshr-proto` 中管道并发读写、`shutdown`、`FIRST_PIPE_INSTANCE` 测试通过；用第二个 Windows 账户连接管道被拒绝。
+- 进展：
+  - 新增 `sshr_proto::local_ipc`（`mod.rs` 公共部分，`unix.rs` 搬入原 `server.rs` 的 socket 目录/残留 socket/对端 uid 逻辑和测试，`windows.rs` 命名管道）；`transport.rs` 的 `impl ShutdownWrite for UnixStream` 移入 `unix.rs`。host 的 `server`（`socket_path()` 改为 `endpoint()`）、`bridge`、`session`、`install`（取路径）和 client 的 `askpass`（4 字节大端长度前缀）改用它；e2e 的 socket 测试按平台拆出权限检查。
+  - Windows 实现：SDDL `D:P(A;;GA;;;<SID>)`、`FIRST_PIPE_INSTANCE`（报 already running）、`PIPE_REJECT_REMOTE_CLIENTS`、两端按 SID 校验对端、重叠 I/O（每个句柄读写各用自己的事件）、`ERROR_PIPE_BUSY` 时 `WaitNamedPipeW` 重试 2 秒、客户端用 `SECURITY_IDENTIFICATION` 打开。
+  - 与 4.2 的出入：①私有通道用 `LocalListener::bind_private(tag)` 一步完成（Unix 上要连同 0700 目录一起清理），没有单独的 `private_endpoint`；②`accept` 的取消统一用 `Canceller`（Unix 自连一次唤醒，Windows 用取消事件 + `CancelIoEx`）；③`shutdown()` 只用停止事件取消挂起的读写，不调 `DisconnectNamedPipe`，因为它会丢掉对端还没读走的数据（告别消息）；连接在最后一个句柄关闭时断开，对端先读完剩余数据再读到 EOF。`shutdown_read()` 在两个平台上都只停读，`session.rs` 的两步收尾不变。
+  - 验证：macOS `cargo clippy --workspace --all-targets -- -D warnings` 通过；`TMPDIR=/tmp cargo test --workspace` 除已知的计时测试（`stdio_streams_video`、clipboard worker）外全过，含迁移后的 local_ipc 测试、e2e `socket_bridge_handshake_and_replacement`、askpass 测试、管道名纯函数测试；`scripts/check-windows.sh -p sshr-proto` 通过；`cargo xwin test -p sshr-proto --no-run` 能编译出 Windows 测试。附带结果：`cargo xwin check -p sshr-host --all-targets` 已能通过，只剩 `cli.rs` 的 `service_prefix` 未使用警告（阶段 6）；client 目前只卡在 `keychain.rs`。
+  - Windows 上暂不写构建指纹文件（管道旁没有目录），等阶段 3 的 `paths` 提供数据目录后补上。
+  - 待真机验证：`cargo test -p sshr-proto` 中管道测试（双向收发、并发读写不阻塞、`shutdown` 让阻塞的读返回、关闭后对端先读完数据再 EOF、`FIRST_PIPE_INSTANCE` 报 already running、连续 accept、取消 accept）；Windows 上 e2e 的管道 + bridge 握手与会话替换；用第二个 Windows 账户连接管道被拒绝。
 
 ### 阶段 3：目录、弹窗、子进程参数  状态：未开始
 - 目标：去掉代码里写死的 `$HOME/Library/...`、`osascript`、子进程弹控制台窗口的问题。

@@ -27,6 +27,8 @@ mod clipboard;
 pub mod dialog;
 mod error;
 mod frame;
+#[cfg(any(unix, windows))]
+pub mod local_ipc;
 #[cfg(feature = "logging")]
 pub mod logging;
 mod message;

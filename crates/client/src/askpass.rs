@@ -4,25 +4,28 @@
 //!
 //! ssh is started with `SSH_ASKPASS` pointing at this executable. ssh runs it
 //! once per question with the prompt as its argument; that helper process
-//! forwards the prompt over a Unix socket to the `Responder` in the app and
-//! prints the reply for ssh. The socket sits in a fresh 0700 directory, so the
-//! password never appears in arguments or the environment.
+//! forwards the prompt over a private local channel to the `Responder` in
+//! the app and prints the reply for ssh. The channel (a socket in a fresh
+//! 0700 directory, or a pipe only this user may open) keeps the password out
+//! of arguments and the environment.
+//!
+//! Requests and replies are length-prefixed messages, so neither side needs
+//! the other to half-close the connection.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Environment variable that turns `sshr` into the askpass helper.
+use sshr_proto::local_ipc::{self, Canceller, Endpoint, LocalListener, LocalStream};
+
+/// Environment variable that turns `sshr` into the askpass helper. Its value
+/// is the responder's socket path or pipe name.
 pub const SOCKET_ENV: &str = "SSHR_ASKPASS_SOCKET";
 
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Upper bound for one request or reply; prompts and passwords are far smaller.
+const MAX_MESSAGE: usize = 64 * 1024;
 /// Reply bytes: an answer follows, or the question is declined.
 const ANSWER: u8 = b'1';
 const DECLINE: u8 = b'0';
@@ -64,35 +67,30 @@ struct State {
     outcome: AskOutcome,
 }
 
-/// Answers questions for one ssh process; stops and removes its socket on drop.
+/// Answers questions for one ssh process; stops and removes its channel on drop.
 pub struct Responder {
-    dir: PathBuf,
-    socket: PathBuf,
-    stop: Arc<AtomicBool>,
+    endpoint: Endpoint,
+    canceller: Canceller,
     thread: Option<JoinHandle<()>>,
     state: Arc<Mutex<State>>,
 }
 
 impl Responder {
     pub fn start(target: &str, password: Option<String>) -> io::Result<Responder> {
-        let dir = private_dir()?;
-        let socket = dir.join("askpass.sock");
-        let listener = UnixListener::bind(&socket).inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&dir);
-        })?;
-        listener.set_nonblocking(true)?;
+        let listener = LocalListener::bind_private("askpass")?;
+        let endpoint = listener.endpoint().clone();
+        let canceller = listener.canceller();
         let state = Arc::new(Mutex::new(State {
             target: target.to_string(),
             password,
             password_sent: false,
             outcome: AskOutcome::default(),
         }));
-        let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (state, stop) = (state.clone(), stop.clone());
-            thread::Builder::new().name("sshr-askpass".into()).spawn(move || serve(listener, state, stop))?
+            let state = state.clone();
+            thread::Builder::new().name("sshr-askpass".into()).spawn(move || serve(listener, state))?
         };
-        Ok(Responder { dir, socket, stop, thread: Some(thread), state })
+        Ok(Responder { endpoint, canceller, thread: Some(thread), state })
     }
 
     /// Environment that makes ssh ask this responder instead of a terminal.
@@ -101,7 +99,7 @@ impl Responder {
         vec![
             ("SSH_ASKPASS".into(), exe),
             ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
-            (SOCKET_ENV.into(), self.socket.clone().into()),
+            (SOCKET_ENV.into(), self.endpoint.as_os_str().to_owned()),
         ]
     }
 
@@ -112,11 +110,10 @@ impl Responder {
 
 impl Drop for Responder {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.canceller.cancel();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -124,43 +121,58 @@ fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A new directory only this user can enter, under the per-user temp dir.
-/// The counter keeps names unique within the process: the clock alone can
-/// repeat when several responders start at the same moment.
-fn private_dir() -> io::Result<PathBuf> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    let dir = std::env::temp_dir().join(format!("sshr-askpass-{}-{seq}-{nanos}", std::process::id()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    Ok(dir)
-}
-
-fn serve(listener: UnixListener, state: Arc<Mutex<State>>, stop: Arc<AtomicBool>) {
-    while !stop.load(Ordering::Relaxed) {
+/// Answers requests until cancelled; the listener (and with it the
+/// channel) goes away when this returns.
+fn serve(mut listener: LocalListener, state: Arc<Mutex<State>>) {
+    loop {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok(stream) => {
                 if let Err(e) = handle(stream, &state) {
                     tracing::warn!(error = %e, "askpass request failed");
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL_INTERVAL),
+            Err(e) if e.kind() == local_ipc::CANCELLED => return,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                tracing::warn!(error = %e, "askpass connection rejected");
+            }
             Err(e) => {
-                tracing::warn!(error = %e, "askpass socket failed");
+                tracing::warn!(error = %e, "askpass channel failed");
                 return;
             }
         }
     }
 }
 
-fn handle(mut stream: UnixStream, state: &Mutex<State>) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    let mut prompt = String::new();
-    stream.read_to_string(&mut prompt)?;
+/// Writes one message: 4-byte big-endian length, then the bytes.
+fn write_message(mut w: impl Write, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_MESSAGE {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "askpass message too long"));
+    }
+    let mut bytes = (payload.len() as u32).to_be_bytes().to_vec();
+    bytes.extend_from_slice(payload);
+    w.write_all(&bytes)?;
+    w.flush()
+}
+
+/// Reads one message written by `write_message`.
+fn read_message(mut r: impl Read) -> io::Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_MESSAGE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("askpass message of {len} bytes")));
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
+fn handle(mut stream: LocalStream, state: &Mutex<State>) -> io::Result<()> {
+    let prompt = String::from_utf8_lossy(&read_message(&mut stream)?).into_owned();
     let reply = answer(prompt.trim(), state);
     let mut bytes = vec![if reply.is_some() { ANSWER } else { DECLINE }];
     bytes.extend(reply.unwrap_or_default().into_bytes());
-    stream.write_all(&bytes)
+    write_message(&mut stream, &bytes)
 }
 
 /// The reply to one prompt; `None` declines it, which makes ssh give up on
@@ -204,8 +216,8 @@ fn confirm_host_key(target: &str, prompt: &str) -> bool {
 /// Entry point when ssh runs `sshr` as its askpass program: forwards the
 /// prompt and prints the answer. A non-zero exit tells ssh the question was
 /// declined.
-pub fn helper_main(socket: &Path, prompt: &str) -> ExitCode {
-    match ask(socket, prompt) {
+pub fn helper_main(endpoint: &Endpoint, prompt: &str) -> ExitCode {
+    match ask(endpoint, prompt) {
         Ok(Some(answer)) => {
             println!("{answer}");
             ExitCode::SUCCESS
@@ -218,12 +230,10 @@ pub fn helper_main(socket: &Path, prompt: &str) -> ExitCode {
     }
 }
 
-fn ask(socket: &Path, prompt: &str) -> io::Result<Option<String>> {
-    let mut stream = UnixStream::connect(socket)?;
-    stream.write_all(prompt.as_bytes())?;
-    stream.shutdown(std::net::Shutdown::Write)?;
-    let mut reply = Vec::new();
-    stream.read_to_end(&mut reply)?;
+fn ask(endpoint: &Endpoint, prompt: &str) -> io::Result<Option<String>> {
+    let mut stream = LocalStream::connect(endpoint)?;
+    write_message(&mut stream, prompt.as_bytes())?;
+    let reply = read_message(&mut stream)?;
     match reply.split_first() {
         Some((&ANSWER, rest)) => Ok(Some(String::from_utf8_lossy(rest).into_owned())),
         _ => Ok(None),
@@ -248,26 +258,46 @@ mod tests {
     #[test]
     fn sends_password_once_then_reports_rejection() {
         let responder = Responder::start("me@box", Some("secret".into())).unwrap();
-        assert_eq!(ask(&responder.socket, "me@box's password: ").unwrap(), Some("secret".into()));
-        assert_eq!(ask(&responder.socket, "me@box's password: ").unwrap(), None);
+        assert_eq!(ask(&responder.endpoint, "me@box's password: ").unwrap(), Some("secret".into()));
+        assert_eq!(ask(&responder.endpoint, "me@box's password: ").unwrap(), None);
         assert_eq!(responder.outcome(), AskOutcome { password_rejected: true, ..AskOutcome::default() });
     }
 
     #[test]
     fn reports_missing_password_and_declines_other_questions() {
         let responder = Responder::start("me@box", None).unwrap();
-        assert_eq!(ask(&responder.socket, "Enter passphrase for key 'k': ").unwrap(), None);
-        assert_eq!(ask(&responder.socket, "me@box's password: ").unwrap(), None);
+        assert_eq!(ask(&responder.endpoint, "Enter passphrase for key 'k': ").unwrap(), None);
+        assert_eq!(ask(&responder.endpoint, "me@box's password: ").unwrap(), None);
         assert_eq!(responder.outcome(), AskOutcome { password_needed: true, ..AskOutcome::default() });
     }
 
     #[test]
+    #[cfg(unix)]
     fn removes_socket_dir_on_drop() {
         let responder = Responder::start("me@box", None).unwrap();
-        let dir = responder.dir.clone();
+        let dir = responder.endpoint.path().parent().unwrap().to_path_buf();
         assert!(dir.exists());
         drop(responder);
         assert!(!dir.exists());
     }
-}
 
+    #[test]
+    fn messages_are_length_prefixed() {
+        let mut buf = Vec::new();
+        write_message(&mut buf, "密码".as_bytes()).unwrap();
+        write_message(&mut buf, b"").unwrap();
+        assert_eq!(&buf[..4], &6u32.to_be_bytes());
+        let mut r = buf.as_slice();
+        assert_eq!(read_message(&mut r).unwrap(), "密码".as_bytes());
+        assert_eq!(read_message(&mut r).unwrap(), b"");
+        assert_eq!(read_message(&mut r).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn rejects_oversized_messages() {
+        let too_long = vec![0u8; MAX_MESSAGE + 1];
+        assert!(write_message(Vec::new(), &too_long).is_err());
+        let header = ((MAX_MESSAGE + 1) as u32).to_be_bytes();
+        assert_eq!(read_message(header.as_slice()).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+}

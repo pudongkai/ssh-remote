@@ -1,8 +1,6 @@
 //! End-to-end checks against the real binary with the fake capture source.
 
-use std::ffi::OsStr;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -106,14 +104,45 @@ fn version_mismatch_gets_error() {
     peer.wait_exit(Duration::from_secs(10));
 }
 
-fn wait_for_socket(path: &Path) {
-    assert!(poll_until(Duration::from_secs(10), || path.exists()).is_some(), "socket never appeared");
+/// A fresh endpoint for one test server: a socket in a temp dir, or a pipe
+/// with a unique name.
+#[cfg(unix)]
+fn test_endpoint(dir: &std::path::Path) -> OsString {
+    dir.join("sshr/host.sock").into()
+}
+
+#[cfg(windows)]
+fn test_endpoint(_dir: &std::path::Path) -> OsString {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    format!(r"\\.\pipe\sshr-e2e-{}-{nanos}", std::process::id()).into()
+}
+
+/// Waits for the socket file and checks it is srw------- in a 0700 directory.
+#[cfg(unix)]
+fn wait_for_server(endpoint: &OsStr) {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let sock = std::path::Path::new(endpoint);
+    assert!(poll_until(Duration::from_secs(10), || sock.exists()).is_some(), "socket never appeared");
+    let meta = std::fs::metadata(sock).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600, "socket must be srw-------");
+    assert_eq!(std::fs::metadata(sock.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+}
+
+/// Waits until the pipe accepts a connection. The probe connection closes
+/// without a handshake, so it never replaces a session.
+#[cfg(windows)]
+fn wait_for_server(endpoint: &OsStr) {
+    use sshr_proto::local_ipc::{Endpoint, LocalStream};
+    let ep = Endpoint::new(endpoint);
+    let up = poll_until(Duration::from_secs(10), || LocalStream::connect(&ep).is_ok());
+    assert!(up.is_some(), "pipe never appeared");
 }
 
 #[test]
 fn socket_bridge_handshake_and_replacement() {
     let dir = tempfile::tempdir().unwrap();
-    let sock: PathBuf = dir.path().join("sshr/host.sock");
+    let sock = test_endpoint(dir.path());
     let _server = KillOnDrop(
         Command::new(BIN)
             .args(["serve", "--fake-capture", "--log-stderr"])
@@ -121,11 +150,7 @@ fn socket_bridge_handshake_and_replacement() {
             .spawn()
             .unwrap(),
     );
-    wait_for_socket(&sock);
-    let meta = std::fs::metadata(&sock).unwrap();
-    assert!(meta.file_type().is_socket());
-    assert_eq!(meta.permissions().mode() & 0o777, 0o600, "socket must be srw-------");
-    assert_eq!(std::fs::metadata(sock.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    wait_for_server(&sock);
 
     let mut first = Peer::spawn(&["bridge"], &[("SSHR_SOCKET", sock.as_os_str())]);
     expect_ack(first.handshake(Hello::new(0, Quality::Standard, 30)));

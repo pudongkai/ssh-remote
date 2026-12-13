@@ -43,7 +43,7 @@ use crate::session::{EndReason, EventSink, Session};
 fn main() -> ExitCode {
     if let Some(socket) = std::env::var_os(askpass::SOCKET_ENV) {
         let prompt = std::env::args().nth(1).unwrap_or_default();
-        return askpass::helper_main(std::path::Path::new(&socket), &prompt);
+        return askpass::helper_main(&sshr_proto::local_ipc::Endpoint::new(socket), &prompt);
     }
     let argv = sshr_proto::dialog::args_without_psn();
     if argv.get(1).is_some_and(|a| a == cli::HOST_COMMAND) {

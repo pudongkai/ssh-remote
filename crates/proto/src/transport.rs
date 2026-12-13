@@ -3,8 +3,6 @@
 use std::fs::File;
 use std::io::{self, BufWriter, PipeWriter, Read, Stdout, Write};
 use std::net::{Shutdown, TcpStream};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::process::ChildStdin;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -24,13 +22,6 @@ const WRITE_BUFFER: usize = 256 * 1024;
 pub trait ShutdownWrite {
     fn shutdown_write(&mut self) -> io::Result<()> {
         Ok(())
-    }
-}
-
-#[cfg(unix)]
-impl ShutdownWrite for UnixStream {
-    fn shutdown_write(&mut self) -> io::Result<()> {
-        self.shutdown(Shutdown::Write)
     }
 }
 
@@ -205,6 +196,8 @@ fn panicked(what: &str) -> ProtoError {
 mod tests {
     use super::*;
     use crate::{Hello, Quality, IDLE_TIMEOUT};
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
     #[cfg(unix)]
     use std::time::Duration;
 
