@@ -1,6 +1,6 @@
 # 支持 Windows 技术方案
 
-开发状态: TODO
+开发状态: RUNNING
 方案评审: 待评审
 需求来源: 对话需求（控制端、被控端都支持 Windows，Mac↔Windows、Windows↔Windows 任意组合；先做控制端，再做被控端）
 作者: Claude　　日期: 2026-12-13
@@ -553,10 +553,22 @@ Windows 没有全局菜单栏，muda 在 Windows 上是把菜单栏挂到某个�
 
 每个阶段结束时 macOS 上 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 必须通过；从阶段 1 起 `scripts/check-windows.sh` 的通过范围逐步扩大，到阶段 5 起要求整个 workspace 通过。标【真机】的检查需要 Windows 机器，不阻塞下一阶段的开发，但发布前必须全部完成。
 
-### 阶段 1：工具链与 Windows 编译检查基线  状态：未开始
+### 阶段 1：工具链与 Windows 编译检查基线  状态：已完成
 - 目标：修好本机工具链，建立交叉编译检查脚本，弄清楚当前代码在 Windows 目标上哪里编译不过。
 - 改动文件：`scripts/check-windows.sh`（新）、`scripts/common.sh`、`crates/host/Cargo.toml`（`libc` 改为 unix 目标）、`crates/client/Cargo.toml`（`egui-wgpu` 的 mac feature 移到 mac 依赖段）、`crates/proto/src/lib.rs`（doctest 改为泛型）。
 - 完成标准：`rustup target list --installed` 列出 `x86_64-pc-windows-msvc`；`scripts/check-windows.sh -p sshr-proto -p sshr-clipboard` 通过（这两个 crate 现在只差 `transport.rs` 的 `UnixStream`，本阶段先用 `cfg(unix)` 隔离）；host、client 的编译错误清单记录在本方案的阶段进展里；确认 `openh264-sys2` 能用 cargo-xwin 编译；macOS 测试和 clippy 全过。
+- 进展：
+  - 工具链：`rustup target list --installed` 含 `x86_64-pc-windows-msvc`；cargo-xwin 已装；`scripts/common.sh` 新增 `use_llvm_tools`（把 Homebrew llvm 的 `clang-cl`、`llvm-rc` 放进 PATH）和 `windows_target`。
+  - `scripts/check-windows.sh -p sshr-proto -p sshr-clipboard` 通过（check + clippy `-D warnings`）；`transport.rs` 的 `UnixStream` 实现和三个 socket 测试用 `cfg(unix)` 隔离。
+  - `cargo xwin build -p openh264-sys2 --target x86_64-pc-windows-msvc` 通过（clang-cl 编译 C++ 源码，不带汇编）。
+  - macOS 上 `cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 除下面说明的计时类测试外全过。顺带修了 `askpass::private_dir` 并发测试下目录名可能重复的问题（加进程内序号）。
+  - 本机会话里的计时限制：本次开发所在会话的进程计时器被系统限流（33 ms 的 sleep 实际约 170 ms），`host/tests/e2e.rs::stdio_streams_video`（要求 10 秒内 ≥200 帧）稳定失败，`clipboard` 的 `worker` 两个计时测试偶发失败；未改动的 HEAD 上同样失败，与本阶段改动无关，需要在普通终端里复跑确认。另外 `TMPDIR` 路径过长时 askpass 测试的 socket 路径会超过 `SUN_LEN`，跑测试时用 `TMPDIR=/tmp`。
+  - Windows 目标上 `sshr-host` 编译错误（`cargo xwin check -p sshr-host --all-targets`，第一轮共 26 个，lib test 29 个；修掉后编译器可能报出后续错误）：
+    - `server.rs`：`libc`（`getpeereid` 等）未链接；`std::os::unix`、`std::os::fd` 不存在；`PermissionsExt::{mode,from_mode}`、`DirBuilderExt::mode`、`MetadataExt::{uid,dev,ino,mtime,mtime_nsec}`、`FileTypeExt::is_socket`、`Stdin/Stdout::as_fd` 不可用 → 阶段 2（local_ipc）、阶段 3（paths）处理。
+    - `bridge.rs`：`std::os::unix::net`、`std::os::fd`、`Stdin/Stdout::as_fd` → 阶段 2。
+    - `session.rs`：`std::os::unix` → 阶段 2。
+    - `cli.rs:67`：非 macOS 下 `service_prefix` 未使用（警告，clippy 下会变成错误）→ 阶段 6。
+  - `sshr-client` 依赖 `sshr-host` 的 lib，编译在 host 处中止，自身错误还看不到。按源码检查预计会出错的地方：`keychain.rs`（无条件使用 `security_framework`）、`askpass.rs`（`std::os::unix::{fs,net}`）；`fonts.rs`、`prefs.rs` 能编译但路径写死为 macOS → 阶段 2、3、5 处理。`aspect`、`menu`、`reopen`、`host_service` 已有非 macOS 分支。
 
 ### 阶段 2：本机中转模块 local_ipc  状态：未开始
 - 目标：把 Unix socket 相关代码收进 `sshr_proto::local_ipc`，加上 Windows 命名管道实现；host 的 serve/bridge/session 和 client 的 askpass 改用它。

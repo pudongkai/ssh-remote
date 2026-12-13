@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{self, BufWriter, PipeWriter, Read, Stdout, Write};
 use std::net::{Shutdown, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::process::ChildStdin;
 use std::thread::{self, JoinHandle};
@@ -26,6 +27,7 @@ pub trait ShutdownWrite {
     }
 }
 
+#[cfg(unix)]
 impl ShutdownWrite for UnixStream {
     fn shutdown_write(&mut self) -> io::Result<()> {
         self.shutdown(Shutdown::Write)
@@ -203,6 +205,7 @@ fn panicked(what: &str) -> ProtoError {
 mod tests {
     use super::*;
     use crate::{Hello, Quality, IDLE_TIMEOUT};
+    #[cfg(unix)]
     use std::time::Duration;
 
     struct FailingWriter;
@@ -253,6 +256,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn join_timeout_gives_up_then_finishes_once_unblocked() {
         let (a_sock, peer) = UnixStream::pair().unwrap();
         let a = Connection::spawn(FrameReader::new(a_sock.try_clone().unwrap()), a_sock);
@@ -268,6 +272,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn join_timeout_returns_when_threads_end() {
         let (a_sock, peer) = UnixStream::pair().unwrap();
         let a = Connection::spawn(FrameReader::new(a_sock.try_clone().unwrap()), a_sock);
@@ -277,6 +282,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn socket_halves_shut_down_cleanly() {
         let (a_sock, b_sock) = UnixStream::pair().unwrap();
         let a = Connection::spawn(FrameReader::new(a_sock.try_clone().unwrap()), a_sock);

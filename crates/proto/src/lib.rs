@@ -4,13 +4,18 @@
 //! Typical use on either side:
 //!
 //! ```no_run
-//! # fn demo(stream: std::os::unix::net::UnixStream) -> Result<(), sshr_proto::ProtoError> {
+//! # use std::io::{Read, Write};
+//! # fn demo<R, W>(input: R, output: W) -> Result<(), sshr_proto::ProtoError>
+//! # where
+//! #     R: Read + Send + 'static,
+//! #     W: Write + sshr_proto::ShutdownWrite + Send + 'static,
+//! # {
 //! use sshr_proto::{Connection, FrameReader, Message};
-//! let mut reader = FrameReader::new(stream.try_clone()?);
+//! let mut reader = FrameReader::new(input);
 //! let skipped = reader.find_magic()?; // client side only
-//! // The writer half-closes the socket when done, so the peer sees EOF even
-//! // though the reader still holds a clone of it.
-//! let conn = Connection::spawn(reader, stream);
+//! // When the writer finishes it calls `shutdown_write`, so the peer sees EOF
+//! // even if the reader still holds another handle to the same stream.
+//! let conn = Connection::spawn(reader, output);
 //! conn.queue.send(Message::RequestKeyframe).ok();
 //! while let Ok(msg) = conn.incoming.recv() { /* handle */ let _ = (msg, skipped); }
 //! let (_read_result, _write_result) = conn.join();
