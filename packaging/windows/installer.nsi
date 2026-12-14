@@ -1,5 +1,5 @@
 ﻿; Per-user installer for Windows, built by scripts/package-windows.sh:
-;   makensis -DVERSION=0.2.1 -DVERSION_NUM=0.2.1.0 -DSTAGE=<dir> -DICON=<ico> -DOUTFILE=<exe> installer.nsi
+;   makensis -DVERSION=0.3.0 -DVERSION_NUM=0.3.0.0 -DSTAGE=<dir> -DICON=<ico> -DOUTFILE=<exe> installer.nsi
 ; STAGE holds SSHRemote.exe, sshr.exe and 使用说明.txt. The file is UTF-8 with
 ; a BOM so makensis reads the Chinese text correctly.
 ;

@@ -1,5 +1,5 @@
 // Resources linked into both Windows executables (sshr.exe, SSHRemote.exe)
-// by crates/client/build.rs. VERSION_STR ("0.2.1") and VERSION_NUM (0,2,1,0)
+// by crates/client/build.rs. VERSION_STR ("0.3.0") and VERSION_NUM (0,3,0,0)
 // come from CARGO_PKG_VERSION. Numeric constants stand in for the Windows SDK
 // headers so the file compiles without them.
 
