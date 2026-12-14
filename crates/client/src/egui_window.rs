@@ -90,13 +90,7 @@ impl EguiWindow {
 
 impl Gpu {
     fn new(window: Arc<Window>) -> Result<Gpu> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance.create_surface(window.clone()).context("create surface")?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .context("no GPU adapter")?;
+        let crate::gpu::GpuTarget { surface, adapter } = crate::gpu::request_adapter(&window)?;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).context("request device")?;
         let caps = surface.get_capabilities(&adapter);

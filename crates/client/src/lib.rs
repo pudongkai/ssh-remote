@@ -15,6 +15,7 @@ mod decode;
 mod egui_window;
 mod fonts;
 mod geometry;
+mod gpu;
 mod headless;
 mod home;
 mod host_service;
