@@ -2,7 +2,7 @@
 //! settings and recently used targets, stored as `key=value` lines.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use sshr_proto::Quality;
 
@@ -96,8 +96,7 @@ impl Prefs {
 }
 
 fn prefs_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(Path::new(&home).join("Library/Application Support/sshr"))
+    sshr_proto::paths::config_dir().ok()
 }
 
 #[cfg(test)]

@@ -553,89 +553,90 @@ Windows 没有全局菜单栏，muda 在 Windows 上是把菜单栏挂到某个�
 
 每个阶段结束时 macOS 上 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 必须通过；从阶段 1 起 `scripts/check-windows.sh` 的通过范围逐步扩大，到阶段 5 起要求整个 workspace 通过。标【真机】的检查需要 Windows 机器，不阻塞下一阶段的开发，但发布前必须全部完成。
 
-### 阶段 1：工具链与 Windows 编译检查基线  状态：已完成
-- 目标：修好本机工具链，建立交叉编译检查脚本，弄清楚当前代码在 Windows 目标上哪里编译不过。
-- 改动文件：`scripts/check-windows.sh`（新）、`scripts/common.sh`、`crates/host/Cargo.toml`（`libc` 改为 unix 目标）、`crates/client/Cargo.toml`（`egui-wgpu` 的 mac feature 移到 mac 依赖段）、`crates/proto/src/lib.rs`（doctest 改为泛型）。
-- 完成标准：`rustup target list --installed` 列出 `x86_64-pc-windows-msvc`；`scripts/check-windows.sh -p sshr-proto -p sshr-clipboard` 通过（这两个 crate 现在只差 `transport.rs` 的 `UnixStream`，本阶段先用 `cfg(unix)` 隔离）；host、client 的编译错误清单记录在本方案的阶段进展里；确认 `openh264-sys2` 能用 cargo-xwin 编译；macOS 测试和 clippy 全过。
-- 进展：
-  - 工具链：`rustup target list --installed` 含 `x86_64-pc-windows-msvc`；cargo-xwin 已装；`scripts/common.sh` 新增 `use_llvm_tools`（把 Homebrew llvm 的 `clang-cl`、`llvm-rc` 放进 PATH）和 `windows_target`。
-  - `scripts/check-windows.sh -p sshr-proto -p sshr-clipboard` 通过（check + clippy `-D warnings`）；`transport.rs` 的 `UnixStream` 实现和三个 socket 测试用 `cfg(unix)` 隔离。
-  - `cargo xwin build -p openh264-sys2 --target x86_64-pc-windows-msvc` 通过（clang-cl 编译 C++ 源码，不带汇编）。
-  - macOS 上 `cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 除下面说明的计时类测试外全过。顺带修了 `askpass::private_dir` 并发测试下目录名可能重复的问题（加进程内序号）。
-  - 本机会话里的计时限制：本次开发所在会话的进程计时器被系统限流（33 ms 的 sleep 实际约 170 ms），`host/tests/e2e.rs::stdio_streams_video`（要求 10 秒内 ≥200 帧）稳定失败，`clipboard` 的 `worker` 两个计时测试偶发失败；未改动的 HEAD 上同样失败，与本阶段改动无关，需要在普通终端里复跑确认。另外 `TMPDIR` 路径过长时 askpass 测试的 socket 路径会超过 `SUN_LEN`，跑测试时用 `TMPDIR=/tmp`。
-  - Windows 目标上 `sshr-host` 编译错误（`cargo xwin check -p sshr-host --all-targets`，第一轮共 26 个，lib test 29 个；修掉后编译器可能报出后续错误）：
-    - `server.rs`：`libc`（`getpeereid` 等）未链接；`std::os::unix`、`std::os::fd` 不存在；`PermissionsExt::{mode,from_mode}`、`DirBuilderExt::mode`、`MetadataExt::{uid,dev,ino,mtime,mtime_nsec}`、`FileTypeExt::is_socket`、`Stdin/Stdout::as_fd` 不可用 → 阶段 2（local_ipc）、阶段 3（paths）处理。
-    - `bridge.rs`：`std::os::unix::net`、`std::os::fd`、`Stdin/Stdout::as_fd` → 阶段 2。
-    - `session.rs`：`std::os::unix` → 阶段 2。
-    - `cli.rs:67`：非 macOS 下 `service_prefix` 未使用（警告，clippy 下会变成错误）→ 阶段 6。
-  - `sshr-client` 依赖 `sshr-host` 的 lib，编译在 host 处中止，自身错误还看不到。按源码检查预计会出错的地方：`keychain.rs`（无条件使用 `security_framework`）、`askpass.rs`（`std::os::unix::{fs,net}`）；`fonts.rs`、`prefs.rs` 能编译但路径写死为 macOS → 阶段 2、3、5 处理。`aspect`、`menu`、`reopen`、`host_service` 已有非 macOS 分支。
+- [x] 阶段1：工具链与 Windows 编译检查基线
+  - 目标：修好本机工具链，建立交叉编译检查脚本，弄清楚当前代码在 Windows 目标上哪里编译不过。
+  - 改动文件：`scripts/check-windows.sh`（新）、`scripts/common.sh`、`crates/host/Cargo.toml`（`libc` 改为 unix 目标）、`crates/client/Cargo.toml`（`egui-wgpu` 的 mac feature 移到 mac 依赖段）、`crates/proto/src/lib.rs`（doctest 改为泛型）。
+  - 完成标准：`rustup target list --installed` 列出 `x86_64-pc-windows-msvc`；`scripts/check-windows.sh -p sshr-proto -p sshr-clipboard` 通过（这两个 crate 现在只差 `transport.rs` 的 `UnixStream`，本阶段先用 `cfg(unix)` 隔离）；host、client 的编译错误清单记录在本方案的阶段进展里；确认 `openh264-sys2` 能用 cargo-xwin 编译；macOS 测试和 clippy 全过。
+  - 进展：
+    - 工具链：`rustup target list --installed` 含 `x86_64-pc-windows-msvc`；cargo-xwin 已装；`scripts/common.sh` 新增 `use_llvm_tools`（把 Homebrew llvm 的 `clang-cl`、`llvm-rc` 放进 PATH）和 `windows_target`。
+    - `scripts/check-windows.sh -p sshr-proto -p sshr-clipboard` 通过（check + clippy `-D warnings`）；`transport.rs` 的 `UnixStream` 实现和三个 socket 测试用 `cfg(unix)` 隔离。
+    - `cargo xwin build -p openh264-sys2 --target x86_64-pc-windows-msvc` 通过（clang-cl 编译 C++ 源码，不带汇编）。
+    - macOS 上 `cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 除下面说明的计时类测试外全过。顺带修了 `askpass::private_dir` 并发测试下目录名可能重复的问题（加进程内序号）。
+    - 本机会话里的计时限制：本次开发所在会话的进程计时器被系统限流（33 ms 的 sleep 实际约 170 ms），`host/tests/e2e.rs::stdio_streams_video`（要求 10 秒内 ≥200 帧）稳定失败，`clipboard` 的 `worker` 两个计时测试偶发失败；未改动的 HEAD 上同样失败，与本阶段改动无关，需要在普通终端里复跑确认。另外 `TMPDIR` 路径过长时 askpass 测试的 socket 路径会超过 `SUN_LEN`，跑测试时用 `TMPDIR=/tmp`。
+    - Windows 目标上 `sshr-host` 编译错误（`cargo xwin check -p sshr-host --all-targets`，第一轮共 26 个，lib test 29 个；修掉后编译器可能报出后续错误）：
+      - `server.rs`：`libc`（`getpeereid` 等）未链接；`std::os::unix`、`std::os::fd` 不存在；`PermissionsExt::{mode,from_mode}`、`DirBuilderExt::mode`、`MetadataExt::{uid,dev,ino,mtime,mtime_nsec}`、`FileTypeExt::is_socket`、`Stdin/Stdout::as_fd` 不可用 → 阶段 2（local_ipc）、阶段 3（paths）处理。
+      - `bridge.rs`：`std::os::unix::net`、`std::os::fd`、`Stdin/Stdout::as_fd` → 阶段 2。
+      - `session.rs`：`std::os::unix` → 阶段 2。
+      - `cli.rs:67`：非 macOS 下 `service_prefix` 未使用（警告，clippy 下会变成错误）→ 阶段 6。
+    - `sshr-client` 依赖 `sshr-host` 的 lib，编译在 host 处中止，自身错误还看不到。按源码检查预计会出错的地方：`keychain.rs`（无条件使用 `security_framework`）、`askpass.rs`（`std::os::unix::{fs,net}`）；`fonts.rs`、`prefs.rs` 能编译但路径写死为 macOS → 阶段 2、3、5 处理。`aspect`、`menu`、`reopen`、`host_service` 已有非 macOS 分支。
 
-### 阶段 2：本机中转模块 local_ipc  状态：已完成
-- 目标：把 Unix socket 相关代码收进 `sshr_proto::local_ipc`，加上 Windows 命名管道实现；host 的 serve/bridge/session 和 client 的 askpass 改用它。
-- 改动文件：`crates/proto/src/local_ipc/{mod,unix,windows}.rs`（新）、`proto/src/transport.rs`、`proto/Cargo.toml`；`crates/host/src/{server,bridge,session}.rs`、`host/tests/e2e.rs`；`crates/client/src/askpass.rs`。
-- 完成标准：macOS 上原 `server.rs` 的权限/残留 socket/对端 uid 测试迁移后全部通过，e2e 的 socket + bridge 握手与会话替换通过，askpass 单测通过（长度前缀）；`pipe_name_for` 等纯函数单测通过；`scripts/check-windows.sh -p sshr-proto` 通过，`cargo xwin test -p sshr-proto --no-run --target x86_64-pc-windows-msvc` 能编译 Windows 管道测试。【真机】`cargo test -p sshr-proto` 中管道并发读写、`shutdown`、`FIRST_PIPE_INSTANCE` 测试通过；用第二个 Windows 账户连接管道被拒绝。
-- 进展：
-  - 新增 `sshr_proto::local_ipc`（`mod.rs` 公共部分，`unix.rs` 搬入原 `server.rs` 的 socket 目录/残留 socket/对端 uid 逻辑和测试，`windows.rs` 命名管道）；`transport.rs` 的 `impl ShutdownWrite for UnixStream` 移入 `unix.rs`。host 的 `server`（`socket_path()` 改为 `endpoint()`）、`bridge`、`session`、`install`（取路径）和 client 的 `askpass`（4 字节大端长度前缀）改用它；e2e 的 socket 测试按平台拆出权限检查。
-  - Windows 实现：SDDL `D:P(A;;GA;;;<SID>)`、`FIRST_PIPE_INSTANCE`（报 already running）、`PIPE_REJECT_REMOTE_CLIENTS`、两端按 SID 校验对端、重叠 I/O（每个句柄读写各用自己的事件）、`ERROR_PIPE_BUSY` 时 `WaitNamedPipeW` 重试 2 秒、客户端用 `SECURITY_IDENTIFICATION` 打开。
-  - 与 4.2 的出入：①私有通道用 `LocalListener::bind_private(tag)` 一步完成（Unix 上要连同 0700 目录一起清理），没有单独的 `private_endpoint`；②`accept` 的取消统一用 `Canceller`（Unix 自连一次唤醒，Windows 用取消事件 + `CancelIoEx`）；③`shutdown()` 只用停止事件取消挂起的读写，不调 `DisconnectNamedPipe`，因为它会丢掉对端还没读走的数据（告别消息）；连接在最后一个句柄关闭时断开，对端先读完剩余数据再读到 EOF。`shutdown_read()` 在两个平台上都只停读，`session.rs` 的两步收尾不变。
-  - 验证：macOS `cargo clippy --workspace --all-targets -- -D warnings` 通过；`TMPDIR=/tmp cargo test --workspace` 除已知的计时测试（`stdio_streams_video`、clipboard worker）外全过，含迁移后的 local_ipc 测试、e2e `socket_bridge_handshake_and_replacement`、askpass 测试、管道名纯函数测试；`scripts/check-windows.sh -p sshr-proto` 通过；`cargo xwin test -p sshr-proto --no-run` 能编译出 Windows 测试。附带结果：`cargo xwin check -p sshr-host --all-targets` 已能通过，只剩 `cli.rs` 的 `service_prefix` 未使用警告（阶段 6）；client 目前只卡在 `keychain.rs`。
-  - Windows 上暂不写构建指纹文件（管道旁没有目录），等阶段 3 的 `paths` 提供数据目录后补上。
-  - 待真机验证：`cargo test -p sshr-proto` 中管道测试（双向收发、并发读写不阻塞、`shutdown` 让阻塞的读返回、关闭后对端先读完数据再 EOF、`FIRST_PIPE_INSTANCE` 报 already running、连续 accept、取消 accept）；Windows 上 e2e 的管道 + bridge 握手与会话替换；用第二个 Windows 账户连接管道被拒绝。
+- [x] 阶段2：本机中转模块 local_ipc
+  - 目标：把 Unix socket 相关代码收进 `sshr_proto::local_ipc`，加上 Windows 命名管道实现；host 的 serve/bridge/session 和 client 的 askpass 改用它。
+  - 改动文件：`crates/proto/src/local_ipc/{mod,unix,windows}.rs`（新）、`proto/src/transport.rs`、`proto/Cargo.toml`；`crates/host/src/{server,bridge,session}.rs`、`host/tests/e2e.rs`；`crates/client/src/askpass.rs`。
+  - 完成标准：macOS 上原 `server.rs` 的权限/残留 socket/对端 uid 测试迁移后全部通过，e2e 的 socket + bridge 握手与会话替换通过，askpass 单测通过（长度前缀）；`pipe_name_for` 等纯函数单测通过；`scripts/check-windows.sh -p sshr-proto` 通过，`cargo xwin test -p sshr-proto --no-run --target x86_64-pc-windows-msvc` 能编译 Windows 管道测试。【真机】`cargo test -p sshr-proto` 中管道并发读写、`shutdown`、`FIRST_PIPE_INSTANCE` 测试通过；用第二个 Windows 账户连接管道被拒绝。
+  - 进展：
+    - 新增 `sshr_proto::local_ipc`（`mod.rs` 公共部分，`unix.rs` 搬入原 `server.rs` 的 socket 目录/残留 socket/对端 uid 逻辑和测试，`windows.rs` 命名管道）；`transport.rs` 的 `impl ShutdownWrite for UnixStream` 移入 `unix.rs`。host 的 `server`（`socket_path()` 改为 `endpoint()`）、`bridge`、`session`、`install`（取路径）和 client 的 `askpass`（4 字节大端长度前缀）改用它；e2e 的 socket 测试按平台拆出权限检查。
+    - Windows 实现：SDDL `D:P(A;;GA;;;<SID>)`、`FIRST_PIPE_INSTANCE`（报 already running）、`PIPE_REJECT_REMOTE_CLIENTS`、两端按 SID 校验对端、重叠 I/O（每个句柄读写各用自己的事件）、`ERROR_PIPE_BUSY` 时 `WaitNamedPipeW` 重试 2 秒、客户端用 `SECURITY_IDENTIFICATION` 打开。
+    - 与 4.2 的出入：①私有通道用 `LocalListener::bind_private(tag)` 一步完成（Unix 上要连同 0700 目录一起清理），没有单独的 `private_endpoint`；②`accept` 的取消统一用 `Canceller`（Unix 自连一次唤醒，Windows 用取消事件 + `CancelIoEx`）；③`shutdown()` 只用停止事件取消挂起的读写，不调 `DisconnectNamedPipe`，因为它会丢掉对端还没读走的数据（告别消息）；连接在最后一个句柄关闭时断开，对端先读完剩余数据再读到 EOF。`shutdown_read()` 在两个平台上都只停读，`session.rs` 的两步收尾不变。
+    - 验证：macOS `cargo clippy --workspace --all-targets -- -D warnings` 通过；`TMPDIR=/tmp cargo test --workspace` 除已知的计时测试（`stdio_streams_video`、clipboard worker）外全过，含迁移后的 local_ipc 测试、e2e `socket_bridge_handshake_and_replacement`、askpass 测试、管道名纯函数测试；`scripts/check-windows.sh -p sshr-proto` 通过；`cargo xwin test -p sshr-proto --no-run` 能编译出 Windows 测试。附带结果：`cargo xwin check -p sshr-host --all-targets` 已能通过，只剩 `cli.rs` 的 `service_prefix` 未使用警告（阶段 6）；client 目前只卡在 `keychain.rs`。
+    - Windows 上暂不写构建指纹文件（管道旁没有目录），等阶段 3 的 `paths` 提供数据目录后补上。
+    - 待真机验证：`cargo test -p sshr-proto` 中管道测试（双向收发、并发读写不阻塞、`shutdown` 让阻塞的读返回、关闭后对端先读完数据再 EOF、`FIRST_PIPE_INSTANCE` 报 already running、连续 accept、取消 accept）；Windows 上 e2e 的管道 + bridge 握手与会话替换；用第二个 Windows 账户连接管道被拒绝。
 
-### 阶段 3：目录、弹窗、子进程参数  状态：未开始
-- 目标：去掉代码里写死的 `$HOME/Library/...`、`osascript`、子进程弹控制台窗口的问题。
-- 改动文件：`crates/proto/src/paths.rs`、`process.rs`（新）、`proto/src/dialog.rs` → `dialog/{mod,macos,windows}.rs`；`crates/host/src/{logging,server,cli}.rs`、`host/src/install.rs`（`Layout` 改用 `paths`）；`crates/client/src/{prefs,remote}.rs`。
-- 完成标准：macOS 上所有路径与原来一字不差（加单测对比原路径）；dialog 现有测试通过；`scripts/check-windows.sh -p sshr-proto` 通过。【真机】`MessageBoxW`、`TaskDialogIndirect` 弹窗中文显示正常、按钮文字正确。
+- [x] 阶段3：目录、弹窗、子进程参数
+  - 目标：去掉代码里写死的 `$HOME/Library/...`、`osascript`、子进程弹控制台窗口的问题。
+  - 改动文件：`crates/proto/src/paths.rs`、`process.rs`（新）、`proto/src/dialog.rs` → `dialog/{mod,macos,windows}.rs`；`crates/host/src/{logging,server,cli}.rs`、`host/src/install.rs`（`Layout` 改用 `paths`）；`crates/client/src/{prefs,remote}.rs`。
+  - 完成标准：macOS 上所有路径与原来一字不差（加单测对比原路径）；dialog 现有测试通过；`scripts/check-windows.sh -p sshr-proto` 通过。【真机】`MessageBoxW`、`TaskDialogIndirect` 弹窗中文显示正常、按钮文字正确。
+  - 验证：macOS `cargo clippy --workspace --all-targets -- -D warnings` 通过；`TMPDIR=/tmp cargo test --workspace` 全过（含 `paths::current_dirs_match_the_original_home_paths` 对比原路径、dialog 原有测试）；`scripts/check-windows.sh -p sshr-proto --all-features` 通过（脚本新增 `--all-features` 以覆盖 `dialog` feature）。改动：`proto/src/{paths,process}.rs`、`proto/src/dialog/{mod,macos,windows}.rs`、`local_ipc/unix.rs`（`host_endpoint` 用 `paths`）；host `logging.rs`、`server.rs`（`build_stamp_path` 改收 `Endpoint`，Windows 上写 `%LOCALAPPDATA%\sshr\host.build`，只给默认管道写）、`install.rs`（`Layout` 用 `paths`）、`cli.rs`；client `prefs.rs`、`remote.rs`（`configure_background`）。`confirm` 在 Windows 上运行时加载 `TaskDialogIndirect`，没有 Common Controls v6 时退回 `MessageBoxW(MB_OKCANCEL)`。
 
-### 阶段 4：协议 v3 与键码对照表  状态：未开始
-- 目标：`Hello.client_os`、`HelloAck.host_os/host_version`、`HostNotice`；`keymap` 双向对照表；控制端修饰键交换的纯逻辑。
-- 改动文件：`crates/proto/src/{message,lib,keymap}.rs`；`crates/host/src/session.rs`（填 `host_os`）；`crates/client/src/{session,input}.rs`；相关测试。
-- 完成标准：`PROTO_VERSION = 3`；`keymap` 往返测试覆盖全部条目；`swap_modifiers` 各组合单测通过；mac→mac 用 `sshr --headless --command "sshr host serve --stdio --fake-capture"` 仍能解码；旧版本号握手被拒的 e2e 通过。
+- [ ] 阶段4：协议 v3 与键码对照表
+  - 目标：`Hello.client_os`、`HelloAck.host_os/host_version`、`HostNotice`；`keymap` 双向对照表；控制端修饰键交换的纯逻辑。
+  - 改动文件：`crates/proto/src/{message,lib,keymap}.rs`；`crates/host/src/session.rs`（填 `host_os`）；`crates/client/src/{session,input}.rs`；相关测试。
+  - 完成标准：`PROTO_VERSION = 3`；`keymap` 往返测试覆盖全部条目；`swap_modifiers` 各组合单测通过；mac→mac 用 `sshr --headless --command "sshr host serve --stdio --fake-capture"` 仍能解码；旧版本号握手被拒的 e2e 通过。
 
-### 阶段 5：控制端 Windows 可编译可运行  状态：未开始
-- 目标：`sshr-client` 在 Windows 目标上编译通过，Windows 控制端能连接 Mac 被控端（Windows → Mac）。
-- 改动文件：`crates/client/src/keychain/{mod,macos,windows}.rs`、`fonts.rs`、`app.rs`（关闭即退出、单实例）、`input.rs`（扫描码 → mac 键码、交换修饰键）、`view.rs`（Alt+F4）、`cli.rs`（`--remote-os`、`--ssh-program`、`remote_command`、远端系统判断、`cmd /C`）、`launcher.rs`、`session.rs`（判断失败后重连）、`prefs.rs`（`remote_os` 行）、`home.rs`（交换开关、有连接时改画质即时生效、文字）、`host_service.rs`（Windows 分支先显示“本机被控将在后续版本提供”）、`src/bin/sshremote.rs`（新）、`Cargo.toml`；`client/tests/headless.rs`、`tests/common/mod.rs`。
-- 完成标准：`scripts/check-windows.sh -p sshr-client` 通过；`cargo xwin build --release -p sshr-client` 产出两个 exe；macOS 测试全过，Mac 上远端命令字符串与原来一致（单测）。【真机】Windows 11 上：主界面中文正常；用密钥连接 Mac 被控端，画面、鼠标、键盘（Ctrl+C/V 在 Mac 上复制粘贴）正常；密码登录和首次确认指纹在 Win11 自带 OpenSSH 上可用，在 Win10 自带 OpenSSH 上可用或给出升级提示；命令行 `sshr.exe user@mac` 可用；关闭主界面进程退出。
+- [ ] 阶段5：控制端 Windows 可编译可运行
+  - 目标：`sshr-client` 在 Windows 目标上编译通过，Windows 控制端能连接 Mac 被控端（Windows → Mac）。
+  - 改动文件：`crates/client/src/keychain/{mod,macos,windows}.rs`、`fonts.rs`、`app.rs`（关闭即退出、单实例）、`input.rs`（扫描码 → mac 键码、交换修饰键）、`view.rs`（Alt+F4）、`cli.rs`（`--remote-os`、`--ssh-program`、`remote_command`、远端系统判断、`cmd /C`）、`launcher.rs`、`session.rs`（判断失败后重连）、`prefs.rs`（`remote_os` 行）、`home.rs`（交换开关、有连接时改画质即时生效、文字）、`host_service.rs`（Windows 分支先显示“本机被控将在后续版本提供”）、`src/bin/sshremote.rs`（新）、`Cargo.toml`；`client/tests/headless.rs`、`tests/common/mod.rs`。
+  - 完成标准：`scripts/check-windows.sh -p sshr-client` 通过；`cargo xwin build --release -p sshr-client` 产出两个 exe；macOS 测试全过，Mac 上远端命令字符串与原来一致（单测）。【真机】Windows 11 上：主界面中文正常；用密钥连接 Mac 被控端，画面、鼠标、键盘（Ctrl+C/V 在 Mac 上复制粘贴）正常；密码登录和首次确认指纹在 Win11 自带 OpenSSH 上可用，在 Win10 自带 OpenSSH 上可用或给出升级提示；命令行 `sshr.exe user@mac` 可用；关闭主界面进程退出。
 
-### 阶段 6：被控端 Windows 骨架与常驻安装  状态：未开始
-- 目标：`sshr host serve/bridge/check/install/uninstall` 在 Windows 上可用（画面先用假采集源），主界面“本机被控”面板的 Windows 版本。
-- 改动文件：`crates/host/src/windows/{mod,session,power,dpi}.rs`（新）、`host/src/install/{mod,macos,windows}.rs`（由 `install.rs` 拆出）、`host/src/{lib,cli,server}.rs`（构建指纹）、`host/src/platform/mod.rs`、`host/Cargo.toml`；`crates/client/src/host_service.rs`、`home.rs`；`host/tests/install_task.rs`（新）。
-- 完成标准：`render_task_xml` 单测通过；macOS 的 `install_plist.rs` 和 LaunchAgent 行为不变；`scripts/check-windows.sh` 整个 workspace 通过。【真机】`sshr.exe host install` 后 `schtasks /Query /TN "SSHRemote Host (<用户>)"` 显示运行中，`host check` 输出会话、桌面、显示器信息；Mac 上 `sshr --headless --frames 60 --remote-cmd '.\AppData\Local\Programs\SSHRemote\sshr.exe host' win-box`（被控端此时用 `--fake-capture` 安装）返回 0；注销重新登录后服务自动运行；`host uninstall` 后任务和管道都消失；`cmd` 和 PowerShell 两种默认 shell 下远端系统自动判断都能成功。
+- [ ] 阶段6：被控端 Windows 骨架与常驻安装
+  - 目标：`sshr host serve/bridge/check/install/uninstall` 在 Windows 上可用（画面先用假采集源），主界面“本机被控”面板的 Windows 版本。
+  - 改动文件：`crates/host/src/windows/{mod,session,power,dpi}.rs`（新）、`host/src/install/{mod,macos,windows}.rs`（由 `install.rs` 拆出）、`host/src/{lib,cli,server}.rs`（构建指纹）、`host/src/platform/mod.rs`、`host/Cargo.toml`；`crates/client/src/host_service.rs`、`home.rs`；`host/tests/install_task.rs`（新）。
+  - 完成标准：`render_task_xml` 单测通过；macOS 的 `install_plist.rs` 和 LaunchAgent 行为不变；`scripts/check-windows.sh` 整个 workspace 通过。【真机】`sshr.exe host install` 后 `schtasks /Query /TN "SSHRemote Host (<用户>)"` 显示运行中，`host check` 输出会话、桌面、显示器信息；Mac 上 `sshr --headless --frames 60 --remote-cmd '.\AppData\Local\Programs\SSHRemote\sshr.exe host' win-box`（被控端此时用 `--fake-capture` 安装）返回 0；注销重新登录后服务自动运行；`host uninstall` 后任务和管道都消失；`cmd` 和 PowerShell 两种默认 shell 下远端系统自动判断都能成功。
 
-### 阶段 7：被控端截屏与编码  状态：未开始
-- 目标：DXGI Desktop Duplication 采集 + BGRA→I420 + openh264，Mac 能看到 Windows 画面。
-- 改动文件：`crates/host/src/windows/{displays,capture,convert}.rs`（新）、`host/src/video/`（脏区判断移入）、`host/src/macos/frame_info.rs`、`host/src/windows/mod.rs`。
-- 完成标准：`convert.rs`、显示器排序单测在 Mac 上通过；macOS 采集行为不变。【真机】`sshr host serve --stdio` 10 秒内输出的帧拼成 `.h264` 后 `ffprobe` 识别正确、抽帧与桌面一致；Mac → Windows 窗口模式 1080p 屏幕 30 fps；改分辨率、旋转屏幕、打开 UAC 弹窗再关闭后画面自动恢复；第二块显示器（`--display 1`）可用；记录 1080p/1440p/4K 下的 CPU 占用和实际帧率。
+- [ ] 阶段7：被控端截屏与编码
+  - 目标：DXGI Desktop Duplication 采集 + BGRA→I420 + openh264，Mac 能看到 Windows 画面。
+  - 改动文件：`crates/host/src/windows/{displays,capture,convert}.rs`（新）、`host/src/video/`（脏区判断移入）、`host/src/macos/frame_info.rs`、`host/src/windows/mod.rs`。
+  - 完成标准：`convert.rs`、显示器排序单测在 Mac 上通过；macOS 采集行为不变。【真机】`sshr host serve --stdio` 10 秒内输出的帧拼成 `.h264` 后 `ffprobe` 识别正确、抽帧与桌面一致；Mac → Windows 窗口模式 1080p 屏幕 30 fps；改分辨率、旋转屏幕、打开 UAC 弹窗再关闭后画面自动恢复；第二块显示器（`--display 1`）可用；记录 1080p/1440p/4K 下的 CPU 占用和实际帧率。
 
-### 阶段 8：被控端键鼠注入  状态：未开始
-- 目标：SendInput 注入鼠标、滚轮、键盘，`release_all`。
-- 改动文件：`crates/host/src/windows/input.rs`（新）、`host/src/input_common.rs`（从 `macos/input_state.rs` 移出共用部分）、`host/src/macos/{input,input_state}.rs`。
-- 完成标准：`to_absolute`、滚轮折算、按键记录单测通过；macOS 原有 `input_state` 测试迁移后全过。【真机】Mac → Windows：移动、单击、双击、右键、拖拽窗口、纵横滚动方向正确；中英文输入（被控端输入法）；Cmd+C/V 复制粘贴、Cmd+A、Option+Tab 之外的 Alt 组合；多显示器（含左侧负坐标、不同缩放）点击位置准确；控制端窗口失焦后被控端无卡键；Windows → Windows 同样检查一遍。
+- [ ] 阶段8：被控端键鼠注入
+  - 目标：SendInput 注入鼠标、滚轮、键盘，`release_all`。
+  - 改动文件：`crates/host/src/windows/input.rs`（新）、`host/src/input_common.rs`（从 `macos/input_state.rs` 移出共用部分）、`host/src/macos/{input,input_state}.rs`。
+  - 完成标准：`to_absolute`、滚轮折算、按键记录单测通过；macOS 原有 `input_state` 测试迁移后全过。【真机】Mac → Windows：移动、单击、双击、右键、拖拽窗口、纵横滚动方向正确；中英文输入（被控端输入法）；Cmd+C/V 复制粘贴、Cmd+A、Option+Tab 之外的 Alt 组合；多显示器（含左侧负坐标、不同缩放）点击位置准确；控制端窗口失焦后被控端无卡键；Windows → Windows 同样检查一遍。
 
-### 阶段 9：Win32 剪贴板  状态：未开始
-- 目标：`WinClipboard` 后端，Windows 两端的文本和图片同步。
-- 改动文件：`crates/clipboard/src/windows.rs`（新）、`clipboard/src/{lib,native,test_support}.rs`、`clipboard/Cargo.toml`。
-- 完成标准：CRLF 转换、DIB↔PNG 单测在 Mac 上通过；macOS 剪贴板测试不变。【真机】Mac ↔ Windows、Windows ↔ Windows：中文文本双向 1 秒内同步；Windows 截图工具截图、浏览器复制图片能在 Mac 粘贴；Mac 截图能粘贴到 Windows 的画图和微信；5 MB 图片传输期间画面不停顿；`#[ignore]` 的剪贴板读写测试在 Windows 上手动执行通过。
+- [ ] 阶段9：Win32 剪贴板
+  - 目标：`WinClipboard` 后端，Windows 两端的文本和图片同步。
+  - 改动文件：`crates/clipboard/src/windows.rs`（新）、`clipboard/src/{lib,native,test_support}.rs`、`clipboard/Cargo.toml`。
+  - 完成标准：CRLF 转换、DIB↔PNG 单测在 Mac 上通过；macOS 剪贴板测试不变。【真机】Mac ↔ Windows、Windows ↔ Windows：中文文本双向 1 秒内同步；Windows 截图工具截图、浏览器复制图片能在 Mac 粘贴；Mac 截图能粘贴到 Windows 的画图和微信；5 MB 图片传输期间画面不停顿；`#[ignore]` 的剪贴板读写测试在 Windows 上手动执行通过。
 
-### 阶段 10：打包、图标与文档  状态：未开始
-- 目标：在 Mac 上产出 Windows 安装包和 zip；README 增加 Windows 章节。
-- 改动文件：`scripts/package-windows.sh`（新）、`scripts/make-icons.sh`、`scripts/make-ico.py`（新）、`packaging/icons/Client.ico`（新）、`packaging/windows/{sshr.rc,sshr.manifest,installer.nsi}`（新）、`crates/client/build.rs`（新）、`README.md`、`.gitignore`。
-- 完成标准：`scripts/package-windows.sh` 生成 `dist/sshr-<版本>-windows-x64-setup.exe`、`.zip` 和 `.sha256`；`llvm-readobj --coff-resources` 显示两个 exe 都有图标和清单；`bash -n scripts/*.sh` 通过；macOS 的 `scripts/package.sh` 不受影响。【真机】安装包在普通用户下无需管理员即可安装、开始菜单图标正常、卸载干净（任务、文件、卸载项）；覆盖安装升级后服务指向新版本。
+- [ ] 阶段10：打包、图标与文档
+  - 目标：在 Mac 上产出 Windows 安装包和 zip；README 增加 Windows 章节。
+  - 改动文件：`scripts/package-windows.sh`（新）、`scripts/make-icons.sh`、`scripts/make-ico.py`（新）、`packaging/icons/Client.ico`（新）、`packaging/windows/{sshr.rc,sshr.manifest,installer.nsi}`（新）、`crates/client/build.rs`（新）、`README.md`、`.gitignore`。
+  - 完成标准：`scripts/package-windows.sh` 生成 `dist/sshr-<版本>-windows-x64-setup.exe`、`.zip` 和 `.sha256`；`llvm-readobj --coff-resources` 显示两个 exe 都有图标和清单；`bash -n scripts/*.sh` 通过；macOS 的 `scripts/package.sh` 不受影响。【真机】安装包在普通用户下无需管理员即可安装、开始菜单图标正常、卸载干净（任务、文件、卸载项）；覆盖安装升级后服务指向新版本。
 
-### 阶段 11：真机全组合验证与收尾  状态：未开始
-- 目标：按第 7 节手工清单把四种组合走一遍，修复发现的问题；README 常见问题补齐（OpenSSH 安装、管理员公钥位置、锁屏/UAC 限制、SmartScreen）。
-- 改动文件：视问题而定；`README.md`。
-- 完成标准：【真机】Mac→Mac 回归（画面、键鼠、剪贴板、画质切换、启用/停止被控）无退化；Mac→Windows、Windows→Mac、Windows→Windows 清单全部通过；Win10 与 Win11 各走一遍；结果记在本阶段的进展里。
+- [ ] 阶段11：真机全组合验证与收尾
+  - 目标：按第 7 节手工清单把四种组合走一遍，修复发现的问题；README 常见问题补齐（OpenSSH 安装、管理员公钥位置、锁屏/UAC 限制、SmartScreen）。
+  - 改动文件：视问题而定；`README.md`。
+  - 完成标准：【真机】Mac→Mac 回归（画面、键鼠、剪贴板、画质切换、启用/停止被控）无退化；Mac→Windows、Windows→Mac、Windows→Windows 清单全部通过；Win10 与 Win11 各走一遍；结果记在本阶段的进展里。
 
-### 阶段 12：aarch64 编译检查（可选）  状态：未开始
-- 目标：`aarch64-pc-windows-msvc` 编译通过，必要时出包。
-- 改动文件：`scripts/check-windows.sh`、`scripts/package-windows.sh`。
-- 完成标准：`scripts/check-windows.sh --arm64` 通过。【真机】有 ARM 设备时跑一遍阶段 11 的 Windows 被控清单。
+- [ ] 阶段12：aarch64 编译检查（可选）
+  - 目标：`aarch64-pc-windows-msvc` 编译通过，必要时出包。
+  - 改动文件：`scripts/check-windows.sh`、`scripts/package-windows.sh`。
+  - 完成标准：`scripts/check-windows.sh --arm64` 通过。【真机】有 ARM 设备时跑一遍阶段 11 的 Windows 被控清单。
 
-### 阶段 13：GPU 颜色转换与硬件编码（可选）  状态：未开始
-- 目标：`ID3D11VideoProcessor` 完成缩放、旋转、BGRA→NV12；Media Foundation H.264 硬件编码通过 `Platform::encoder_factory` 接入，不可用时退回 openh264。
-- 改动文件：`crates/host/src/windows/{gpu_convert,mf_encoder}.rs`（新）、`windows/{capture,mod}.rs`、`host/Cargo.toml`。
-- 完成标准：Mac 上编译检查通过。【真机】4K 屏原画档 30 fps、CPU 占用明显低于阶段 7 记录的数值；在无硬件编码的虚拟机上自动退回 openh264。
+- [ ] 阶段13：GPU 颜色转换与硬件编码（可选）
+  - 目标：`ID3D11VideoProcessor` 完成缩放、旋转、BGRA→NV12；Media Foundation H.264 硬件编码通过 `Platform::encoder_factory` 接入，不可用时退回 openh264。
+  - 改动文件：`crates/host/src/windows/{gpu_convert,mf_encoder}.rs`（新）、`windows/{capture,mod}.rs`、`host/Cargo.toml`。
+  - 完成标准：Mac 上编译检查通过。【真机】4K 屏原画档 30 fps、CPU 占用明显低于阶段 7 记录的数值；在无硬件编码的虚拟机上自动退回 openh264。
 
 ## 9. 需要用户决定的问题
 

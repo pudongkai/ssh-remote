@@ -24,9 +24,14 @@ windows = { version = "0.62", features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
@@ -35,7 +40,7 @@ tempfile.workspace = true
 [features]
 # `logging::init_stderr` and friends, shared by both binaries.
 logging = ["dep:tracing-subscriber"]
-# `dialog::prompt` / `alert` (osascript) for the apps' Finder launch mode.
+# `dialog::confirm` / `alert`: osascript on macOS, MessageBoxW / TaskDialogIndirect on Windows.
 dialog = []
 # Helpers for integration tests that run the binaries as child processes.
 test-support = []

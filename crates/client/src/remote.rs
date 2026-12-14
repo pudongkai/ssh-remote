@@ -52,7 +52,8 @@ impl RemoteProcess {
     /// Starts `program` with extra environment variables `env`.
     pub fn spawn(program: &str, args: &[String], env: &[(String, OsString)]) -> Result<(RemoteProcess, RemoteIo)> {
         tracing::info!(program, ?args, "starting transport process");
-        let mut child = Command::new(program)
+        let mut cmd = Command::new(program);
+        let mut child = sshr_proto::process::configure_background(&mut cmd)
             .args(args)
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())

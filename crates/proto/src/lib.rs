@@ -32,6 +32,8 @@ pub mod local_ipc;
 #[cfg(feature = "logging")]
 pub mod logging;
 mod message;
+pub mod paths;
+pub mod process;
 mod queue;
 #[cfg(feature = "test-support")]
 pub mod test_support;

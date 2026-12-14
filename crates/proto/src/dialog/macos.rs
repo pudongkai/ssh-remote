@@ -1,12 +1,13 @@
-//! Modal dialogs for the apps' Finder launch mode, shown through `osascript`.
+//! Dialogs shown through `osascript`.
 //!
 //! User-visible text is passed as `on run argv` arguments, never spliced into
 //! the AppleScript source, so no quoting or escaping is needed and the text
 //! cannot change the script.
 
-use std::ffi::OsString;
 use std::io;
 use std::process::{Command, Output};
+
+use super::AlertStyle;
 
 /// Dialog without an input box, with Cancel / OK buttons.
 /// argv: title, message, cancel label, ok label.
@@ -28,12 +29,6 @@ end run"#;
 
 /// AppleScript error number for "User canceled".
 const USER_CANCELED: &str = "(-128)";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlertStyle {
-    Informational,
-    Critical,
-}
 
 /// Asks the user to confirm. Returns false if the user pressed Cancel.
 pub fn confirm(title: &str, message: &str, ok: &str) -> io::Result<bool> {
@@ -80,16 +75,6 @@ fn cancel_or(output: Output) -> io::Result<Option<String>> {
     Err(io::Error::other(format!("osascript failed ({}): {}", output.status, stderr.trim())))
 }
 
-/// Command line arguments without the `-psn_<n>_<n>` process serial number
-/// that older macOS versions add when an app is opened from Finder.
-pub fn args_without_psn() -> Vec<OsString> {
-    filter_psn(std::env::args_os())
-}
-
-fn filter_psn(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
-    args.into_iter().filter(|a| !a.to_string_lossy().starts_with("-psn_")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,12 +92,6 @@ mod tests {
         for script in [CONFIRM_SCRIPT, ALERT_SCRIPT] {
             assert!(script.starts_with("on run argv"));
         }
-    }
-
-    #[test]
-    fn psn_argument_is_dropped() {
-        let args = ["/Applications/X.app/Contents/MacOS/x", "-psn_0_12345", "serve"].map(OsString::from);
-        assert_eq!(filter_psn(args), ["/Applications/X.app/Contents/MacOS/x", "serve"].map(OsString::from));
     }
 
     /// Runs osascript with a script that only echoes argv, so no UI is shown.

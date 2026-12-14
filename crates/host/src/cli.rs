@@ -28,7 +28,7 @@ enum Command {
         /// Use a synthetic video source and log input instead of injecting it.
         #[arg(long)]
         fake_capture: bool,
-        /// Log to stderr instead of ~/Library/Logs/sshr-host.log (socket mode).
+        /// Log to stderr instead of sshr-host.log in the log directory (socket mode).
         #[arg(long)]
         log_stderr: bool,
     },
@@ -114,7 +114,8 @@ fn launch(_service_prefix: &[&str]) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Logs to ~/Library/Logs/sshr-host.log, or stderr when asked or without HOME.
+/// Logs to `sshr-host.log` in the log directory, or stderr when asked or when
+/// that directory is unknown.
 pub fn init_serve_logging(to_stderr: bool) {
     match logging::default_log_file() {
         Some(path) if !to_stderr => logging::init_file(&path, "info"),

@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use sshr_proto::paths;
 
 use crate::server;
 
@@ -37,19 +38,23 @@ pub struct Layout {
     pub login_plist: PathBuf,
     pub log_dir: PathBuf,
     pub socket: PathBuf,
+    pub build_stamp: PathBuf,
 }
 
 impl Layout {
     pub fn current() -> Result<Layout> {
-        let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+        let dirs = paths::Dirs::current().context("user directories")?;
+        let home = paths::home_dir().context("home directory")?;
         let exe = std::env::current_exe().context("current executable")?;
         let exe = exe.canonicalize().with_context(|| format!("resolve {}", exe.display()))?;
+        let endpoint = server::endpoint()?;
         Ok(Layout {
             exe,
-            plist: home.join(format!("Library/Application Support/sshr/{LABEL}.plist")),
+            plist: dirs.data.join(format!("{LABEL}.plist")),
             login_plist: home.join(format!("Library/LaunchAgents/{LABEL}.plist")),
-            log_dir: home.join("Library/Logs"),
-            socket: server::endpoint()?.path().to_path_buf(),
+            log_dir: dirs.log,
+            socket: endpoint.path().to_path_buf(),
+            build_stamp: server::build_stamp_path(&endpoint)?,
         })
     }
 }
@@ -84,7 +89,7 @@ pub fn service_running() -> bool {
 pub fn service_outdated() -> bool {
     let Ok(layout) = Layout::current() else { return false };
     let Ok(ours) = server::exe_fingerprint(&layout.exe) else { return false };
-    let running = fs::read_to_string(server::build_stamp_path(&layout.socket)).unwrap_or_default();
+    let running = fs::read_to_string(&layout.build_stamp).unwrap_or_default();
     running.trim() != ours
 }
 
@@ -96,7 +101,7 @@ pub fn uninstall() -> Result<()> {
     remove_file_if_present(&layout.plist)?;
     remove_file_if_present(&layout.login_plist)?;
     remove_stale_socket(&layout.socket)?;
-    remove_file_if_present(&server::build_stamp_path(&layout.socket))?;
+    remove_file_if_present(&layout.build_stamp)?;
     tracing::info!(logs = %layout.log_dir.display(), "service uninstalled, logs kept");
     Ok(())
 }

@@ -29,10 +29,21 @@ pub fn endpoint() -> Result<Endpoint> {
     Endpoint::from_env_or(SOCKET_ENV, local_ipc::host_endpoint).context("host endpoint")
 }
 
-/// Where the service records which build of the executable it runs:
-/// `host.build` next to the socket.
-pub fn build_stamp_path(socket: &Path) -> PathBuf {
-    socket.with_extension("build")
+/// Where the service on `endpoint` records which build of the executable it
+/// runs: `host.build` next to the socket.
+#[cfg(unix)]
+pub fn build_stamp_path(endpoint: &Endpoint) -> Result<PathBuf> {
+    Ok(endpoint.path().with_extension("build"))
+}
+
+/// A pipe has no directory, so the stamp goes in the data directory. Only the
+/// default endpoint has one; services on other pipes (tests) record nothing.
+#[cfg(windows)]
+pub fn build_stamp_path(endpoint: &Endpoint) -> Result<PathBuf> {
+    if *endpoint != local_ipc::host_endpoint().context("host endpoint")? {
+        anyhow::bail!("no build stamp for non-default endpoint {endpoint}");
+    }
+    Ok(sshr_proto::paths::data_dir().context("data directory")?.join("host.build"))
 }
 
 /// Identifies one copy of an executable file. Replacing the app (a new
@@ -55,19 +66,14 @@ pub fn exe_fingerprint(exe: &Path) -> Result<String> {
 }
 
 /// Lets the app notice a service still running a replaced executable.
-#[cfg(unix)]
 fn write_build_stamp(endpoint: &Endpoint) -> Result<()> {
     let exe = std::env::current_exe().context("current executable")?;
     let exe = exe.canonicalize().with_context(|| format!("resolve {}", exe.display()))?;
-    let stamp = build_stamp_path(endpoint.path());
+    let stamp = build_stamp_path(endpoint)?;
+    if let Some(dir) = stamp.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
     fs::write(&stamp, exe_fingerprint(&exe)?).with_context(|| format!("write {}", stamp.display()))
-}
-
-/// A pipe has no directory to put the stamp next to. Windows does not record
-/// the build until the service has a data directory of its own.
-#[cfg(windows)]
-fn write_build_stamp(_endpoint: &Endpoint) -> Result<()> {
-    Ok(())
 }
 
 /// Serves sessions on `endpoint` forever. A connection that completes the

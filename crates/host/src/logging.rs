@@ -9,7 +9,7 @@ use sshr_proto::logging::env_filter;
 
 /// Default log file for the background service.
 pub fn default_log_file() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Logs/sshr-host.log"))
+    sshr_proto::paths::log_dir().ok().map(|dir| dir.join(sshr_proto::paths::HOST_LOG_FILE))
 }
 
 /// Appends logs to `path`, falling back to stderr if it cannot be opened.

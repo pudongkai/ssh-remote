@@ -15,10 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::{cancelled_error, wrong_user_error, Endpoint};
 use crate::ShutdownWrite;
 
-/// `~/Library/Application Support/sshr/host.sock`.
+/// `host.sock` in the data directory (`~/Library/Application Support/sshr`).
 pub fn host_endpoint() -> io::Result<Endpoint> {
-    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
-    Ok(Endpoint::new(PathBuf::from(home).join("Library/Application Support/sshr/host.sock")))
+    Ok(Endpoint::new(crate::paths::data_dir()?.join("host.sock")))
 }
 
 /// A connected socket whose peer runs as the same user.
