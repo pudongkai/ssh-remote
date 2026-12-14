@@ -5,7 +5,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use sshr_proto::test_support::{poll_until, KillOnDrop};
-use sshr_proto::{write_frame, FrameReader, Hello, Message, Quality, PROTO_VERSION};
+use sshr_proto::{write_frame, FrameReader, Hello, Message, Os, Quality, PROTO_VERSION};
 
 const BIN: &str = env!("CARGO_BIN_EXE_sshr-host");
 
@@ -59,6 +59,8 @@ fn expect_ack(msg: Message) {
         Message::HelloAck(ack) => {
             assert_eq!(ack.proto_version, PROTO_VERSION);
             assert_eq!(ack.displays.len(), 1);
+            assert_eq!(ack.host_os, Os::current());
+            assert_eq!(ack.host_version, env!("CARGO_PKG_VERSION"));
         }
         other => panic!("expected HelloAck, got {other:?}"),
     }
@@ -97,9 +99,35 @@ fn stdio_streams_video() {
 
 #[test]
 fn version_mismatch_gets_error() {
+    for version in [PROTO_VERSION - 1, PROTO_VERSION + 1] {
+        let mut peer = Peer::spawn(&["serve", "--stdio", "--fake-capture"], &[]);
+        let hello = Hello { proto_version: version, ..Hello::new(0, Quality::High, 30) };
+        match peer.handshake(hello) {
+            Message::Error { message } => assert!(message.contains("upgrade both sides"), "{message}"),
+            other => panic!("version {version}: expected Error, got {other:?}"),
+        }
+        assert_eq!(peer.recv(), None);
+        peer.wait_exit(Duration::from_secs(10));
+    }
+}
+
+/// An old client whose `Hello` lacks `client_os` still gets the mismatch error.
+#[test]
+fn version_2_hello_gets_error() {
+    use std::io::Write;
     let mut peer = Peer::spawn(&["serve", "--stdio", "--fake-capture"], &[]);
-    let hello = Hello { proto_version: PROTO_VERSION + 1, ..Hello::new(0, Quality::High, 30) };
-    assert!(matches!(peer.handshake(hello), Message::Error { .. }));
+    assert_eq!(peer.reader.find_magic().unwrap(), 0);
+    // postcard of the v2 `Message::Hello`: variant 0, proto_version 2, display 0,
+    // quality High (variant 1), fps 30.
+    let body = [0u8, 2, 0, 1, 30];
+    let stdin = peer.stdin.as_mut().unwrap();
+    stdin.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+    stdin.write_all(&body).unwrap();
+    stdin.flush().unwrap();
+    match peer.recv() {
+        Some(Message::Error { message }) => assert!(message.contains("upgrade both sides"), "{message}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
     assert_eq!(peer.recv(), None);
     peer.wait_exit(Duration::from_secs(10));
 }

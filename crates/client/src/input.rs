@@ -1,6 +1,6 @@
 //! Translates winit input events into protocol messages.
 
-use sshr_proto::{Message, MouseButtonKind, ScrollUnit};
+use sshr_proto::{Message, MouseButtonKind, Os, ScrollUnit};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::platform::scancode::PhysicalKeyExtScancode;
 
@@ -17,6 +17,35 @@ pub fn key_message(event: &KeyEvent) -> Option<Message> {
         return None;
     };
     Some(Message::Key { keycode, down: event.state == ElementState::Pressed })
+}
+
+/// macOS virtual keycodes of the swapped modifiers.
+const KVK_COMMAND: u16 = 0x37;
+const KVK_RIGHT_COMMAND: u16 = 0x36;
+const KVK_CONTROL: u16 = 0x3B;
+const KVK_RIGHT_CONTROL: u16 = 0x3E;
+
+/// Whether Ctrl and Cmd/Win trade places: only between a Mac and a Windows
+/// end, so each user keeps their own shortcut habits (Cmd+C on a Mac
+/// controlling Windows, Ctrl+C on Windows controlling a Mac).
+pub fn modifiers_swapped(client_os: Os, host_os: Os, enabled: bool) -> bool {
+    enabled && matches!((client_os, host_os), (Os::MacOs, Os::Windows) | (Os::Windows, Os::MacOs))
+}
+
+/// Swaps Command and Control (left with left, right with right) in a macOS
+/// keycode when `modifiers_swapped` says so. The swap is its own inverse, so
+/// the same mapping serves both directions; Option/Alt and Shift never change.
+pub fn swap_modifiers(keycode: u16, client_os: Os, host_os: Os, enabled: bool) -> u16 {
+    if !modifiers_swapped(client_os, host_os, enabled) {
+        return keycode;
+    }
+    match keycode {
+        KVK_COMMAND => KVK_CONTROL,
+        KVK_CONTROL => KVK_COMMAND,
+        KVK_RIGHT_COMMAND => KVK_RIGHT_CONTROL,
+        KVK_RIGHT_CONTROL => KVK_RIGHT_COMMAND,
+        other => other,
+    }
 }
 
 pub fn button_message(button: MouseButton, state: ElementState) -> Option<Message> {
@@ -58,6 +87,40 @@ mod tests {
             Some(Message::MouseButton { button: MouseButtonKind::Middle, down: false })
         );
         assert_eq!(button_message(MouseButton::Back, ElementState::Pressed), None);
+    }
+
+    const KVK_OPTION: u16 = 0x3A;
+    const KVK_SHIFT: u16 = 0x38;
+    const KVK_ANSI_C: u16 = 0x08;
+
+    #[test]
+    fn swap_between_mac_and_windows() {
+        for (client, host) in [(Os::MacOs, Os::Windows), (Os::Windows, Os::MacOs)] {
+            assert_eq!(swap_modifiers(KVK_COMMAND, client, host, true), KVK_CONTROL);
+            assert_eq!(swap_modifiers(KVK_CONTROL, client, host, true), KVK_COMMAND);
+            assert_eq!(swap_modifiers(KVK_RIGHT_COMMAND, client, host, true), KVK_RIGHT_CONTROL);
+            assert_eq!(swap_modifiers(KVK_RIGHT_CONTROL, client, host, true), KVK_RIGHT_COMMAND);
+            for key in [KVK_OPTION, KVK_SHIFT, KVK_ANSI_C] {
+                assert_eq!(swap_modifiers(key, client, host, true), key);
+            }
+        }
+    }
+
+    #[test]
+    fn no_swap_on_same_system_unknown_system_or_when_disabled() {
+        let cases = [
+            (Os::MacOs, Os::MacOs, true),
+            (Os::Windows, Os::Windows, true),
+            (Os::MacOs, Os::Other, true),
+            (Os::Other, Os::MacOs, true),
+            (Os::MacOs, Os::Windows, false),
+            (Os::Windows, Os::MacOs, false),
+        ];
+        for (client, host, enabled) in cases {
+            for key in [KVK_COMMAND, KVK_CONTROL, KVK_RIGHT_COMMAND, KVK_RIGHT_CONTROL, KVK_OPTION, KVK_ANSI_C] {
+                assert_eq!(swap_modifiers(key, client, host, enabled), key, "{client:?} -> {host:?} enabled={enabled}");
+            }
+        }
     }
 
     #[test]

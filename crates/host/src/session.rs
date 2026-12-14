@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use sshr_proto::crossbeam_channel::{select, Receiver};
 use sshr_proto::local_ipc::LocalStream;
 use sshr_proto::{
-    write_magic, Connection, FrameReader, Hello, HelloAck, Message, ShutdownWrite, IDLE_TIMEOUT, PROTO_VERSION,
+    write_magic, Connection, FrameReader, Hello, HelloAck, Message, Os, ShutdownWrite, IDLE_TIMEOUT, PROTO_VERSION,
 };
 
 use crate::media::Media;
@@ -68,7 +68,7 @@ where
     tracing::info!("session started");
     let Transport { reader, mut writer, socket } = transport;
     write_magic(&mut writer).context("write magic")?;
-    let conn = Connection::spawn(FrameReader::new(reader), writer);
+    let conn = Connection::spawn(FrameReader::new(reader).with_version_probe(), writer);
     let end = drive(&conn, platform, &stop, on_hello);
     tracing::info!(reason = ?end, "session ended");
     close_queue(&conn, &end);
@@ -92,7 +92,7 @@ fn drive(conn: &Connection, platform: &dyn Platform, stop: &Receiver<String>, on
         Ok(hello) => hello,
         Err(end) => return end,
     };
-    tracing::info!(display = hello.display, quality = ?hello.quality, fps = hello.fps, "hello received");
+    tracing::info!(display = hello.display, quality = ?hello.quality, fps = hello.fps, client_os = ?hello.client_os, "hello received");
     if hello.proto_version != PROTO_VERSION {
         tracing::warn!(client = hello.proto_version, host = PROTO_VERSION, "protocol version mismatch");
         return End::Fatal(format!(
@@ -107,7 +107,13 @@ fn drive(conn: &Connection, platform: &dyn Platform, stop: &Receiver<String>, on
         tracing::warn!(error = %e, "cannot list displays");
         Vec::new()
     });
-    let ack = HelloAck { proto_version: PROTO_VERSION, displays: displays.clone(), permissions: platform.permissions() };
+    let ack = HelloAck {
+        proto_version: PROTO_VERSION,
+        displays: displays.clone(),
+        permissions: platform.permissions(),
+        host_os: Os::current(),
+        host_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
     if conn.queue.send(Message::HelloAck(ack)).is_err() {
         return End::PeerClosed;
     }
@@ -148,7 +154,7 @@ fn message_loop(conn: &Connection, platform: &dyn Platform, stop: &Receiver<Stri
             }
             Message::Pong { .. } => {}
             Message::Bye { .. } | Message::Error { .. } => return peer_end(msg).expect("bye or error"),
-            Message::Hello(_) | Message::HelloAck(_) | Message::VideoFrame(_) => {
+            Message::Hello(_) | Message::HelloAck(_) | Message::VideoFrame(_) | Message::HostNotice { .. } => {
                 tracing::warn!(?msg, "unexpected message ignored");
             }
             Message::SetVideo { quality, fps } => media.set_video(platform, quality, fps, &conn.queue),

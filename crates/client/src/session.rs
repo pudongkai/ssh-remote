@@ -11,8 +11,8 @@ use anyhow::Result;
 use crossbeam_channel::{bounded, select, Receiver, Sender, TrySendError};
 use sshr_clipboard::ClipboardSync;
 use sshr_proto::{
-    time, Connection, DisplayInfo, FrameReader, Hello, HelloAck, Message, Permissions, SendQueue, VideoFrame,
-    IDLE_TIMEOUT, PING_INTERVAL, PROTO_VERSION,
+    time, Connection, DisplayInfo, FrameReader, Hello, HelloAck, Message, NoticeKind, Os, Permissions, SendQueue,
+    VideoFrame, IDLE_TIMEOUT, PING_INTERVAL, PROTO_VERSION,
 };
 
 use crate::decode::{spawn_decoder, FrameSlot, KeyframeGate};
@@ -72,6 +72,8 @@ impl fmt::Display for EndReason {
 pub struct Connected {
     pub display: DisplayInfo,
     pub permissions: Permissions,
+    /// Decides whether modifier keys are swapped before sending.
+    pub host_os: Os,
     /// Queue for input events.
     pub input: SendQueue,
 }
@@ -81,6 +83,8 @@ pub enum Event {
     /// A frame with this sequence number was decoded into the slot.
     Frame(u64),
     Rtt(Duration),
+    /// The host reported a temporary capture state change.
+    Notice(NoticeKind),
     Ended(EndReason),
 }
 
@@ -221,12 +225,20 @@ impl SessionCtx {
         };
         self.connected.store(true, Ordering::Release);
         let screen = ack.displays[self.hello.display as usize].clone();
-        tracing::info!(display = ?screen, permissions = ?ack.permissions, displays = ack.displays.len(), "connected");
+        tracing::info!(
+            display = ?screen,
+            permissions = ?ack.permissions,
+            displays = ack.displays.len(),
+            host_os = ?ack.host_os,
+            host_version = %ack.host_version,
+            "connected"
+        );
         if !ack.permissions.screen || !ack.permissions.accessibility {
             tracing::warn!(permissions = ?ack.permissions, "remote is missing permissions; video or input may not work");
         }
         let input = conn.queue.clone();
-        (self.sink)(Event::Connected(Connected { display: screen, permissions: ack.permissions, input }));
+        let connected = Connected { display: screen, permissions: ack.permissions, host_os: ack.host_os, input };
+        (self.sink)(Event::Connected(connected));
 
         let (video_tx, video_rx) = bounded(DECODE_BACKLOG);
         let sink = self.sink.clone();
@@ -274,6 +286,10 @@ impl SessionCtx {
                 let _ = conn.queue.send(Message::Pong { ts_us });
             }
             Message::ClipboardChunk(chunk) => self.clipboard.on_remote_chunk(chunk),
+            Message::HostNotice { kind } => {
+                tracing::info!(?kind, "host notice");
+                (self.sink)(Event::Notice(kind));
+            }
             Message::Error { message } => return Some(EndReason::RemoteError(message)),
             Message::Bye { message } => return Some(EndReason::RemoteBye(message)),
             other => tracing::debug!(msg = ?other, "ignoring unexpected message"),
@@ -357,7 +373,13 @@ mod tests {
 
     fn ack(version: u32, displays: usize) -> HelloAck {
         let d = DisplayInfo { id: 1, width_pt: 1280, height_pt: 720, scale: 1.0 };
-        HelloAck { proto_version: version, displays: vec![d; displays], permissions: Permissions::default() }
+        HelloAck {
+            proto_version: version,
+            displays: vec![d; displays],
+            permissions: Permissions::default(),
+            host_os: Os::MacOs,
+            host_version: "0.0.0".into(),
+        }
     }
 
     #[test]

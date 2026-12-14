@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use sshr_proto::{Message, Quality};
+use sshr_proto::{Message, NoticeKind, Os, Quality};
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
@@ -14,7 +14,7 @@ use winit::window::{Window, WindowId};
 use crate::decode::FrameSlot;
 use crate::aspect;
 use crate::geometry::{fit_size, to_remote};
-use crate::input::{button_message, key_message, scroll_message};
+use crate::input::{button_message, key_message, modifiers_swapped, scroll_message, swap_modifiers};
 use crate::menu::quality_label;
 use crate::render::Renderer;
 use crate::session::{Connected, EndReason, Event};
@@ -22,6 +22,8 @@ use crate::session::{Connected, EndReason, Event};
 const TITLE_INTERVAL: Duration = Duration::from_secs(1);
 /// Share of the monitor the window may cover initially.
 const MAX_SCREEN_SHARE: f64 = 0.9;
+/// Whether Ctrl and Cmd/Win are swapped when the two ends run different systems.
+const SWAP_MODIFIERS: bool = true;
 
 pub struct SessionView {
     label: String,
@@ -31,6 +33,8 @@ pub struct SessionView {
     connected: Option<Connected>,
     rtt: Option<Duration>,
     ended: Option<EndReason>,
+    /// The host reported that capture is blocked (lock screen or UAC).
+    capture_blocked: bool,
     fps: FpsCounter,
     frames_rendered: u64,
     next_title: Instant,
@@ -56,6 +60,7 @@ impl SessionView {
             connected: None,
             rtt: None,
             ended: None,
+            capture_blocked: false,
             fps: FpsCounter::new(Instant::now()),
             frames_rendered: 0,
             next_title: Instant::now(),
@@ -85,7 +90,7 @@ impl SessionView {
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::KeyboardInput { event, .. } => {
                 if let Some(msg) = key_message(&event) {
-                    self.send(msg);
+                    self.send(self.swap_key(msg));
                 }
             }
             WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position.x, position.y),
@@ -106,6 +111,10 @@ impl SessionView {
             Event::Connected(c) => self.on_connected(c),
             Event::Frame(_) => self.window.request_redraw(),
             Event::Rtt(rtt) => self.rtt = Some(rtt),
+            Event::Notice(kind) => {
+                self.capture_blocked = kind == NoticeKind::CaptureBlocked;
+                self.update_title();
+            }
             Event::Ended(reason) => {
                 if self.ended.is_none() {
                     self.ended = Some(reason);
@@ -138,6 +147,16 @@ impl SessionView {
         self.next_title
     }
 
+    /// Applies the modifier swap for the connected host's system.
+    fn swap_key(&self, msg: Message) -> Message {
+        match (msg, &self.connected) {
+            (Message::Key { keycode, down }, Some(c)) => {
+                Message::Key { keycode: swap_modifiers(keycode, Os::current(), c.host_os, SWAP_MODIFIERS), down }
+            }
+            (msg, _) => msg,
+        }
+    }
+
     /// Input is dropped before the handshake and after disconnect.
     fn send(&self, msg: Message) {
         if let (Some(c), None) = (&self.connected, &self.ended) {
@@ -158,6 +177,9 @@ impl SessionView {
             missing.push("accessibility");
         }
         let mut parts = Vec::new();
+        if self.capture_blocked {
+            parts.push("被控端处于锁屏或 UAC 界面".into());
+        }
         if !missing.is_empty() {
             parts.push(format!("remote lacks permission: {}", missing.join(", ")));
         }
@@ -180,6 +202,8 @@ impl SessionView {
         let (width, height) = fit_size((c.display.width_pt, c.display.height_pt), limit);
         let _ = self.window.request_inner_size(LogicalSize::new(width, height));
         aspect::lock_aspect_ratio(&self.window, c.display.width_pt, c.display.height_pt);
+        let swapped = modifiers_swapped(Os::current(), c.host_os, SWAP_MODIFIERS);
+        tracing::info!(host_os = ?c.host_os, swapped, "modifier swap decided");
         self.connected = Some(c);
         self.update_title();
     }

@@ -2,12 +2,22 @@
 
 use std::io::{self, Read, Write};
 
-use crate::{Message, ProtoError, MAGIC, MAGIC_SEARCH_LIMIT, MAX_FRAME_LEN};
+use crate::{Hello, Message, Os, ProtoError, Quality, MAGIC, MAGIC_SEARCH_LIMIT, MAX_FRAME_LEN, PROTO_VERSION};
 
 const LEN_PREFIX: usize = 4;
 const READ_CHUNK: usize = 64 * 1024;
 const NOISE_PREVIEW: usize = 256;
 const SHRINK_ABOVE: usize = 4 * READ_CHUNK;
+/// postcard variant index of `Message::Hello` (its first variant).
+const HELLO_VARIANT: u32 = 0;
+
+/// Protocol version of a `Hello` frame body written by any protocol version.
+/// Relies on what every version keeps fixed: `Hello` is variant 0 of `Message`
+/// and `proto_version` is its first field. `None` if the body is not a `Hello`.
+pub fn peek_hello_version(body: &[u8]) -> Option<u32> {
+    let ((variant, version), _) = postcard::take_from_bytes::<(u32, u32)>(body).ok()?;
+    (variant == HELLO_VARIANT).then_some(version)
+}
 
 /// Serializes `msg` into a complete frame including the length prefix.
 pub fn encode_frame(msg: &Message) -> Result<Vec<u8>, ProtoError> {
@@ -41,11 +51,22 @@ pub struct FrameReader<R> {
     buf: Vec<u8>,
     start: usize,
     end: usize,
+    /// See `with_version_probe`.
+    probe_hello: bool,
 }
 
 impl<R: Read> FrameReader<R> {
     pub fn new(inner: R) -> Self {
-        FrameReader { inner, buf: Vec::new(), start: 0, end: 0 }
+        FrameReader { inner, buf: Vec::new(), start: 0, end: 0, probe_hello: false }
+    }
+
+    /// A `Hello` from another protocol version that fails to decode is returned
+    /// as a `Hello` carrying only its `proto_version` (other fields are
+    /// placeholders), so the host can answer with a version mismatch error
+    /// instead of dropping the connection.
+    pub fn with_version_probe(mut self) -> Self {
+        self.probe_hello = true;
+        self
     }
 
     pub fn get_ref(&self) -> &R {
@@ -121,13 +142,22 @@ impl<R: Read> FrameReader<R> {
     fn take_frame(&mut self, len: usize) -> Result<Message, ProtoError> {
         let body_start = self.start + LEN_PREFIX;
         let body = &self.buf[body_start..body_start + len];
-        let (msg, rest) = postcard::take_from_bytes(body).map_err(ProtoError::Decode)?;
-        if !rest.is_empty() {
-            return Err(ProtoError::TrailingBytes { len: rest.len() });
-        }
+        let msg = match postcard::take_from_bytes(body) {
+            Ok((msg, [])) => msg,
+            Ok((_, rest)) => self.foreign_hello(body).ok_or(ProtoError::TrailingBytes { len: rest.len() })?,
+            Err(e) => self.foreign_hello(body).ok_or(ProtoError::Decode(e))?,
+        };
         self.start = body_start + len;
         self.release_if_drained();
         Ok(msg)
+    }
+
+    /// Placeholder `Hello` for an undecodable frame that is a `Hello` of another version.
+    fn foreign_hello(&self, body: &[u8]) -> Option<Message> {
+        let version = peek_hello_version(body).filter(|&v| self.probe_hello && v != PROTO_VERSION)?;
+        tracing::warn!(version, "hello from another protocol version");
+        let hello = Hello { proto_version: version, display: 0, quality: Quality::default(), fps: 0, client_os: Os::Other };
+        Some(Message::Hello(hello))
     }
 
     /// Rewinds an empty buffer and frees memory left over from an unusually large frame.
@@ -178,7 +208,9 @@ fn log_noise(noise: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClipboardChunk, ClipboardKind, Hello, Quality, VideoFrame};
+    use crate::{
+        ClipboardChunk, ClipboardKind, DisplayInfo, Hello, HelloAck, NoticeKind, Os, Permissions, Quality, VideoFrame,
+    };
 
     /// Yields the underlying bytes in fixed-size pieces to simulate partial reads.
     struct Trickle {
@@ -199,6 +231,16 @@ mod tests {
     fn sample_messages() -> Vec<Message> {
         vec![
             Message::Hello(Hello::new(1, Quality::High, 30)),
+            Message::Hello(Hello { client_os: Os::Windows, ..Hello::new(0, Quality::Standard, 0) }),
+            Message::HelloAck(HelloAck {
+                proto_version: crate::PROTO_VERSION,
+                displays: vec![DisplayInfo { id: 3, width_pt: 1920, height_pt: 1080, scale: 1.5 }],
+                permissions: Permissions { screen: true, accessibility: false },
+                host_os: Os::Windows,
+                host_version: "0.3.0".into(),
+            }),
+            Message::HostNotice { kind: NoticeKind::CaptureBlocked },
+            Message::HostNotice { kind: NoticeKind::CaptureResumed },
             Message::SetVideo { quality: Quality::Original, fps: 60 },
             Message::VideoFrame(VideoFrame {
                 seq: 7,
@@ -226,6 +268,66 @@ mod tests {
 
     fn read_all<R: Read>(reader: &mut FrameReader<R>) -> Vec<Message> {
         std::iter::from_fn(|| reader.read_message().unwrap()).collect()
+    }
+
+    /// Body of a version 2 `Hello`: the v3 layout without `client_os`.
+    fn v2_hello_body() -> Vec<u8> {
+        #[derive(serde::Serialize)]
+        enum OldMessage {
+            Hello { proto_version: u32, display: u32, quality: Quality, fps: u32 },
+        }
+        postcard::to_allocvec(&OldMessage::Hello { proto_version: 2, display: 0, quality: Quality::High, fps: 30 }).unwrap()
+    }
+
+    fn frame_of(body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn peek_hello_version_reads_any_version() {
+        let current = encode_frame(&Message::Hello(Hello::new(1, Quality::High, 30))).unwrap();
+        assert_eq!(peek_hello_version(&current[LEN_PREFIX..]), Some(PROTO_VERSION));
+        let other = Hello { proto_version: 7, ..Hello::new(0, Quality::Standard, 0) };
+        let other = encode_frame(&Message::Hello(other)).unwrap();
+        assert_eq!(peek_hello_version(&other[LEN_PREFIX..]), Some(7));
+        assert_eq!(peek_hello_version(&v2_hello_body()), Some(2));
+        let ping = encode_frame(&Message::Ping { ts_us: 5 }).unwrap();
+        assert_eq!(peek_hello_version(&ping[LEN_PREFIX..]), None);
+        assert_eq!(peek_hello_version(&[]), None);
+        assert_eq!(peek_hello_version(&[0]), None);
+    }
+
+    #[test]
+    fn version_probe_turns_old_hello_into_placeholder() {
+        let mut bytes = frame_of(&v2_hello_body());
+        bytes.extend(encode_frame(&Message::Ping { ts_us: 9 }).unwrap());
+        let mut reader = FrameReader::new(io::Cursor::new(bytes.clone())).with_version_probe();
+        match reader.read_message().unwrap() {
+            Some(Message::Hello(h)) => assert_eq!((h.proto_version, h.client_os), (2, Os::Other)),
+            other => panic!("expected placeholder Hello, got {other:?}"),
+        }
+        assert_eq!(reader.read_message().unwrap(), Some(Message::Ping { ts_us: 9 }));
+
+        let mut plain = FrameReader::new(io::Cursor::new(bytes));
+        assert!(matches!(plain.read_message(), Err(ProtoError::Decode(_))));
+    }
+
+    /// A newer `Hello` with extra fields also becomes a placeholder; a broken
+    /// frame claiming the current version stays an error.
+    #[test]
+    fn version_probe_limits() {
+        let mut newer = encode_frame(&Message::Hello(Hello { proto_version: 9, ..Hello::new(0, Quality::High, 30) })).unwrap();
+        newer.push(0x01);
+        let len = (newer.len() - LEN_PREFIX) as u32;
+        newer[..LEN_PREFIX].copy_from_slice(&len.to_be_bytes());
+        let mut reader = FrameReader::new(io::Cursor::new(newer)).with_version_probe();
+        assert!(matches!(reader.read_message(), Ok(Some(Message::Hello(h))) if h.proto_version == 9));
+
+        let truncated = frame_of(&[0, PROTO_VERSION as u8]);
+        let mut reader = FrameReader::new(io::Cursor::new(truncated)).with_version_probe();
+        assert!(matches!(reader.read_message(), Err(ProtoError::Decode(_))));
     }
 
     #[test]

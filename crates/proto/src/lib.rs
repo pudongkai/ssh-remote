@@ -27,6 +27,7 @@ mod clipboard;
 pub mod dialog;
 mod error;
 mod frame;
+pub mod keymap;
 #[cfg(any(unix, windows))]
 pub mod local_ipc;
 #[cfg(feature = "logging")]
@@ -44,9 +45,9 @@ use std::time::Duration;
 
 pub use clipboard::{split_clipboard, ClipboardAssembler, ClipboardData};
 pub use error::{ProtoError, QueueClosed, TrySendError};
-pub use frame::{encode_frame, write_frame, write_magic, FrameReader};
+pub use frame::{encode_frame, peek_hello_version, write_frame, write_magic, FrameReader};
 pub use message::{
-    ClipboardChunk, ClipboardKind, DisplayInfo, Hello, HelloAck, Message, MouseButtonKind,
+    ClipboardChunk, ClipboardKind, DisplayInfo, Hello, HelloAck, Message, MouseButtonKind, NoticeKind, Os,
     Permissions, Priority, Quality, ScrollUnit, VideoFrame,
 };
 pub use queue::{send_queue, QueueReceiver, SendQueue};
@@ -56,7 +57,7 @@ pub use transport::{spawn_reader, spawn_writer, Connection, JoinResult, PendingJ
 pub use crossbeam_channel;
 
 /// Bumped on any incompatible change to `Message`.
-pub const PROTO_VERSION: u32 = 2;
+pub const PROTO_VERSION: u32 = 3;
 
 /// Sent by the host before the first frame; lets the client skip shell banner noise.
 pub const MAGIC: [u8; 6] = *b"SSHR\x00\x01";

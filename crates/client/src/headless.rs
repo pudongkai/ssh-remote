@@ -24,7 +24,7 @@ pub fn run(session: Session, events: Receiver<Event>, frames: u64) -> bool {
                 }
             }
             Ok(Event::Ended(reason)) => break Err(format!("session ended early: {reason}")),
-            Ok(Event::Connected(_) | Event::Rtt(_)) => {}
+            Ok(Event::Connected(_) | Event::Rtt(_) | Event::Notice(_)) => {}
             Err(_) => break Err(format!("timed out after {}s", HEADLESS_TIMEOUT.as_secs())),
         }
     };

@@ -38,6 +38,9 @@ pub enum Message {
     Error { message: String },
     /// Both directions: orderly shutdown.
     Bye { message: String },
+    /// H→C, optional: the host cannot capture or inject for a while (e.g. a
+    /// Windows host on the lock screen or a UAC prompt).
+    HostNotice { kind: NoticeKind },
 }
 
 /// Send-queue lane. Lower variants are written first.
@@ -66,13 +69,44 @@ pub struct Hello {
     pub quality: Quality,
     /// 0 means the host default.
     pub fps: u32,
+    pub client_os: Os,
 }
 
 impl Hello {
-    /// Builds a `Hello` carrying the current `PROTO_VERSION`.
+    /// Builds a `Hello` carrying the current `PROTO_VERSION` and this build's OS.
     pub fn new(display: u32, quality: Quality, fps: u32) -> Self {
-        Hello { proto_version: PROTO_VERSION, display, quality, fps }
+        Hello { proto_version: PROTO_VERSION, display, quality, fps, client_os: Os::current() }
     }
+}
+
+/// Operating system of one end, exchanged in the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Os {
+    MacOs,
+    Windows,
+    Other,
+}
+
+impl Os {
+    /// The OS this binary was compiled for.
+    pub const fn current() -> Os {
+        if cfg!(target_os = "macos") {
+            Os::MacOs
+        } else if cfg!(windows) {
+            Os::Windows
+        } else {
+            Os::Other
+        }
+    }
+}
+
+/// Kind of `Message::HostNotice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NoticeKind {
+    /// Capture and input are blocked (secure desktop: lock screen, UAC).
+    CaptureBlocked,
+    /// Capture works again after `CaptureBlocked`.
+    CaptureResumed,
 }
 
 /// Video quality preset. The host maps each to a resolution cap and bitrate.
@@ -94,6 +128,9 @@ pub struct HelloAck {
     pub proto_version: u32,
     pub displays: Vec<DisplayInfo>,
     pub permissions: Permissions,
+    pub host_os: Os,
+    /// Host package version (`CARGO_PKG_VERSION`), for upgrade hints.
+    pub host_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

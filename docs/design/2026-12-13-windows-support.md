@@ -588,12 +588,13 @@ Windows 没有全局菜单栏，muda 在 Windows 上是把菜单栏挂到某个�
   - 完成标准：macOS 上所有路径与原来一字不差（加单测对比原路径）；dialog 现有测试通过；`scripts/check-windows.sh -p sshr-proto` 通过。【真机】`MessageBoxW`、`TaskDialogIndirect` 弹窗中文显示正常、按钮文字正确。
   - 验证：macOS `cargo clippy --workspace --all-targets -- -D warnings` 通过；`TMPDIR=/tmp cargo test --workspace` 全过（含 `paths::current_dirs_match_the_original_home_paths` 对比原路径、dialog 原有测试）；`scripts/check-windows.sh -p sshr-proto --all-features` 通过（脚本新增 `--all-features` 以覆盖 `dialog` feature）。改动：`proto/src/{paths,process}.rs`、`proto/src/dialog/{mod,macos,windows}.rs`、`local_ipc/unix.rs`（`host_endpoint` 用 `paths`）；host `logging.rs`、`server.rs`（`build_stamp_path` 改收 `Endpoint`，Windows 上写 `%LOCALAPPDATA%\sshr\host.build`，只给默认管道写）、`install.rs`（`Layout` 用 `paths`）、`cli.rs`；client `prefs.rs`、`remote.rs`（`configure_background`）。`confirm` 在 Windows 上运行时加载 `TaskDialogIndirect`，没有 Common Controls v6 时退回 `MessageBoxW(MB_OKCANCEL)`。
 
-- [ ] 阶段4：协议 v3 与键码对照表
+- [x] 阶段4：协议 v3 与键码对照表
   - 目标：`Hello.client_os`、`HelloAck.host_os/host_version`、`HostNotice`；`keymap` 双向对照表；控制端修饰键交换的纯逻辑。
   - 改动文件：`crates/proto/src/{message,lib,keymap}.rs`；`crates/host/src/session.rs`（填 `host_os`）；`crates/client/src/{session,input}.rs`；相关测试。
   - 完成标准：`PROTO_VERSION = 3`；`keymap` 往返测试覆盖全部条目；`swap_modifiers` 各组合单测通过；mac→mac 用 `sshr --headless --command "sshr host serve --stdio --fake-capture"` 仍能解码；旧版本号握手被拒的 e2e 通过。
+  - 验证：`cargo clippy --workspace --all-targets -- -D warnings` 通过；`TMPDIR=/tmp cargo test --workspace` 全过（proto 57、e2e 5、headless 3；`headless_decodes_frames_from_sshr_host_subcommand` 即 mac→mac `--command "sshr host serve --stdio --fake-capture"` 解码）；`scripts/check-windows.sh -p sshr-proto --all-features` 通过。改动：`proto/src/{message,lib,frame,keymap}.rs`（`Os`、`NoticeKind`、`HostNotice`、`PROTO_VERSION=3`；`keymap` 119 项一对一 + 只用于 Win→mac 的别名 PC F13/F14、カタカナ）、host `session.rs`、`tests/e2e.rs`、client `session.rs`、`input.rs`（`swap_modifiers`）、`view.rs`（按 `host_os` 交换，开关先固定为开；`CaptureBlocked` 时标题提示）、`headless.rs`。补充：被控端 `FrameReader::with_version_probe()` 用 `peek_hello_version` 读出解不开的旧/新版 Hello 的版本号，回“upgrade both sides”的 Error（e2e `version_2_hello_gets_error`）；旧版被控端那一侧无法补救，只会断开。Pause 不映射；mac F13/F14 发到 Windows 用 PrintScreen/ScrollLock。
 
-- [ ] 阶段5：控制端 Windows 可编译可运行
+- [~] 阶段5：控制端 Windows 可编译可运行
   - 目标：`sshr-client` 在 Windows 目标上编译通过，Windows 控制端能连接 Mac 被控端（Windows → Mac）。
   - 改动文件：`crates/client/src/keychain/{mod,macos,windows}.rs`、`fonts.rs`、`app.rs`（关闭即退出、单实例）、`input.rs`（扫描码 → mac 键码、交换修饰键）、`view.rs`（Alt+F4）、`cli.rs`（`--remote-os`、`--ssh-program`、`remote_command`、远端系统判断、`cmd /C`）、`launcher.rs`、`session.rs`（判断失败后重连）、`prefs.rs`（`remote_os` 行）、`home.rs`（交换开关、有连接时改画质即时生效、文字）、`host_service.rs`（Windows 分支先显示“本机被控将在后续版本提供”）、`src/bin/sshremote.rs`（新）、`Cargo.toml`；`client/tests/headless.rs`、`tests/common/mod.rs`。
   - 完成标准：`scripts/check-windows.sh -p sshr-client` 通过；`cargo xwin build --release -p sshr-client` 产出两个 exe；macOS 测试全过，Mac 上远端命令字符串与原来一致（单测）。【真机】Windows 11 上：主界面中文正常；用密钥连接 Mac 被控端，画面、鼠标、键盘（Ctrl+C/V 在 Mac 上复制粘贴）正常；密码登录和首次确认指纹在 Win11 自带 OpenSSH 上可用，在 Win10 自带 OpenSSH 上可用或给出升级提示；命令行 `sshr.exe user@mac` 可用；关闭主界面进程退出。
