@@ -1,6 +1,7 @@
 //! tracing setup. stdout carries the protocol, so logs never go there.
 
 use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -28,4 +29,18 @@ pub fn init_file(path: &Path, default: &str) {
             tracing::warn!(path = %path.display(), error = %e, "cannot open log file, logging to stderr");
         }
     }
+}
+
+/// Also appends panics to `path`: a service started by Windows Task Scheduler
+/// has no stderr that ends up anywhere. The previous hook still runs.
+pub fn log_panics_to(path: PathBuf) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            let thread = std::thread::current();
+            let backtrace = std::backtrace::Backtrace::force_capture();
+            let _ = writeln!(file, "PANIC in thread {}: {info}\n{backtrace}", thread.name().unwrap_or("unnamed"));
+        }
+        previous(info);
+    }));
 }

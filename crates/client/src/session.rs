@@ -389,12 +389,15 @@ mod tests {
         assert!(check_ack(&ack(PROTO_VERSION + 1, 1), 0).is_err());
     }
 
+    #[cfg(unix)]
     struct NoClipboard;
 
+    #[cfg(unix)]
     impl ClipboardSync for NoClipboard {
         fn on_remote_chunk(&mut self, _chunk: sshr_proto::ClipboardChunk) {}
     }
 
+    #[cfg(unix)]
     fn start(program: &str, args: &[&str]) -> (Session, Receiver<Event>) {
         let (tx, rx) = crossbeam_channel::unbounded();
         let sink: EventSink = Arc::new(move |e| {
@@ -406,6 +409,7 @@ mod tests {
     }
 
     /// The remote never sends the stream header (e.g. ssh still connecting).
+    #[cfg(unix)]
     #[test]
     fn stop_before_handshake_kills_promptly_and_counts_as_local_quit() {
         let (session, events) = start("sleep", &["30"]);
@@ -418,6 +422,7 @@ mod tests {
         assert!(matches!(events.try_recv(), Ok(Event::Ended(EndReason::LocalQuit))));
     }
 
+    #[cfg(unix)]
     #[test]
     fn remote_without_stream_is_still_a_failure() {
         let (session, events) = start("echo", &["hello"]);

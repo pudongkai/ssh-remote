@@ -1,10 +1,11 @@
 //! One client session: magic, handshake, then the message loop until the peer
 //! leaves, goes idle, or the server replaces the session.
 
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use sshr_proto::crossbeam_channel::{select, Receiver};
 use sshr_proto::local_ipc::LocalStream;
 use sshr_proto::{
@@ -65,12 +66,25 @@ where
 {
     let span = tracing::info_span!("session", id);
     let _guard = span.enter();
-    tracing::info!("session started");
+    // Connections that leave before Hello are mostly probes checking whether
+    // the service runs; they only show up in debug logs.
+    tracing::debug!("connection accepted");
     let Transport { reader, mut writer, socket } = transport;
-    write_magic(&mut writer).context("write magic")?;
+    if let Err(e) = write_magic(&mut writer) {
+        tracing::debug!(error = %e, "peer gone before the stream header");
+        return Ok(End::PeerClosed);
+    }
     let conn = Connection::spawn(FrameReader::new(reader).with_version_probe(), writer);
-    let end = drive(&conn, platform, &stop, on_hello);
-    tracing::info!(reason = ?end, "session ended");
+    let greeted = Cell::new(false);
+    let end = drive(&conn, platform, &stop, || {
+        greeted.set(true);
+        on_hello();
+    });
+    if greeted.get() || end != End::PeerClosed {
+        tracing::info!(reason = ?end, "session ended");
+    } else {
+        tracing::debug!("connection closed before Hello");
+    }
     close_queue(&conn, &end);
     shutdown(conn, socket.as_ref());
     Ok(end)

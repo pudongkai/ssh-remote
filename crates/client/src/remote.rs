@@ -196,6 +196,7 @@ mod tests {
         assert_eq!(lines.last().map(String::as_str), Some("line 14"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn collects_stderr_of_the_process() {
         let args = vec!["-c".to_string(), "echo one >&2; echo two >&2; exit 3".to_string()];

@@ -34,13 +34,14 @@ enum Command {
     },
     /// Forward stdin/stdout to the running service (invoked through ssh).
     Bridge,
-    /// Print permission status and displays.
+    /// Print permission (macOS) or session (Windows) status and displays.
     Check,
-    /// Install the LaunchAgent for this executable and (re)start the service.
-    #[cfg(target_os = "macos")]
+    /// Set up the service for this executable (a LaunchAgent on macOS, a
+    /// scheduled task started at logon on Windows) and (re)start it.
+    #[cfg(any(target_os = "macos", windows))]
     Install,
-    /// Stop the service and remove its LaunchAgent (the app and logs stay).
-    #[cfg(target_os = "macos")]
+    /// Stop the service and remove its LaunchAgent or scheduled task (the app and logs stay).
+    #[cfg(any(target_os = "macos", windows))]
     Uninstall,
 }
 
@@ -64,11 +65,12 @@ pub fn main(program: &[&str], args: Vec<OsString>) -> ExitCode {
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 fn run(command: Command, service_prefix: &[&str]) -> Result<()> {
     match command {
         Command::Serve { stdio, fake_capture, log_stderr } => {
             init_serve_logging(stdio || log_stderr);
+            #[cfg(windows)]
+            crate::windows::dpi::set_per_monitor_v2();
             let platform = create_platform(PlatformOptions { fake_capture });
             if stdio {
                 server::serve_stdio(platform)
@@ -88,12 +90,12 @@ fn run(command: Command, service_prefix: &[&str]) -> Result<()> {
             logging::init_stderr("warn");
             check()
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         Command::Install => {
             logging::init_stderr("info");
             crate::install::install(service_prefix).map(drop)
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         Command::Uninstall => {
             logging::init_stderr("info");
             crate::install::uninstall()
@@ -115,15 +117,19 @@ fn launch(_service_prefix: &[&str]) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Logs to `sshr-host.log` in the log directory, or stderr when asked or when
-/// that directory is unknown.
+/// Logs, panics included, to `sshr-host.log` in the log directory, or to
+/// stderr when asked or when that directory is unknown.
 pub fn init_serve_logging(to_stderr: bool) {
     match logging::default_log_file() {
-        Some(path) if !to_stderr => logging::init_file(&path, "info"),
+        Some(path) if !to_stderr => {
+            logging::init_file(&path, "info");
+            logging::log_panics_to(path);
+        }
         _ => logging::init_stderr("info"),
     }
 }
 
+#[cfg(not(windows))]
 fn check() -> Result<()> {
     let platform = create_platform(PlatformOptions::default());
     let perms = platform.permissions();
@@ -139,4 +145,60 @@ fn check() -> Result<()> {
         Err(e) => println!("displays: unavailable ({e:#})"),
     }
     Ok(())
+}
+
+/// Where the process runs, what it sees, and the state of the service.
+#[cfg(windows)]
+fn check() -> Result<()> {
+    use crate::windows::{displays, dpi, session::SessionState};
+    dpi::set_per_monitor_v2();
+    println!("system:          {}", windows_version().unwrap_or_else(|| "unknown".into()));
+    let state = SessionState::current();
+    let session = state.process_session.map_or("unknown".into(), |s| s.to_string());
+    let where_ = if state.on_console() { "ok" } else { "NOT the console session (session 0, remote desktop or switched user)" };
+    println!("session:         {session}, active console session {} ({where_})", state.console_session);
+    let desktop = state.input_desktop.as_deref().unwrap_or("secure desktop (lock screen or UAC)");
+    println!("input desktop:   {desktop}");
+    println!("DPI awareness:   {}", dpi::describe());
+    for (i, m) in displays::monitors().iter().enumerate() {
+        let primary = if m.primary { ", primary" } else { "" };
+        println!("display {i}:       {} {}x{} px at ({}, {}), scale {}{primary}", m.device, m.width, m.height, m.left, m.top, m.scale);
+    }
+    print_service_status();
+    println!("note: input does not reach windows of programs running as administrator, the lock screen or UAC prompts.");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn print_service_status() {
+    use crate::install;
+    let yes_no = |ok: bool, yes: &'static str, no: &'static str| if ok { yes } else { no };
+    match install::Layout::current() {
+        Ok(layout) => {
+            let registered = yes_no(install::task_registered(), "registered", "NOT registered");
+            println!("scheduled task:  \"{}\" {registered}", layout.task_name);
+            println!("service exe:     {}", layout.exe.display());
+        }
+        Err(e) => println!("scheduled task:  unknown ({e:#})"),
+    }
+    match server::endpoint() {
+        Ok(endpoint) => {
+            let running = yes_no(install::service_running(), "service running", "service NOT running");
+            println!("pipe:            {endpoint} ({running})");
+        }
+        Err(e) => println!("pipe:            unknown ({e:#})"),
+    }
+    println!("sshd:            {}", yes_no(install::sshd_listening(), "listening on 127.0.0.1:22", "NOT listening on 127.0.0.1:22"));
+}
+
+/// Version number from `ver`, e.g. `10.0.22631.4602`; the words around it
+/// are localized.
+#[cfg(windows)]
+fn windows_version() -> Option<String> {
+    let mut cmd = std::process::Command::new("cmd.exe");
+    cmd.args(["/d", "/c", "ver"]);
+    let out = sshr_proto::process::configure_background(&mut cmd).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let version = text.split(|c: char| !(c.is_ascii_digit() || c == '.')).find(|w| w.matches('.').count() >= 2)?;
+    Some(format!("Windows {version}"))
 }

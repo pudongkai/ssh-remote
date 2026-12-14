@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-    WAIT_OBJECT_0,
+    GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -55,6 +55,20 @@ const BUSY_WAIT: Duration = Duration::from_secs(2);
 /// `\\.\pipe\sshr-host-<SID>`.
 pub fn host_endpoint() -> io::Result<Endpoint> {
     Ok(Endpoint::new(pipe_name_for(&current_user_sid()?, "host")))
+}
+
+/// Whether a server is listening on `endpoint`, without connecting: a
+/// probe connection would start a session on the server. An existing pipe
+/// whose instances are all busy still counts.
+pub fn endpoint_exists(endpoint: &Endpoint) -> bool {
+    let name = wide(endpoint.as_os_str());
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    if unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), 1) }.as_bool() {
+        return true;
+    }
+    // SAFETY: reads this thread's last error, set by the call above.
+    let error = unsafe { GetLastError() };
+    error == ERROR_SEM_TIMEOUT
 }
 
 /// String form (`S-1-5-21-...`) of the current user's SID, for names that

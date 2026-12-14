@@ -290,30 +290,16 @@ impl HomeUi {
 
     fn host_badge(&self, ui: &Ui) -> (&'static str, Color32) {
         let p = palette(ui);
-        if cfg!(windows) {
-            return ("暂不支持", p.muted);
-        }
-        match self.host {
+        match &self.host {
             None => ("检查中", p.muted),
             Some(s) if !s.running => ("未启用", p.muted),
-            Some(s) if s.screen && s.accessibility && s.remote_login => ("可被控制", p.green),
+            Some(s) if s.ready() => ("可被控制", p.green),
             Some(_) => ("未就绪", p.orange),
         }
     }
 
     fn host_card(&mut self, ui: &mut Ui, actions: &mut Vec<HomeAction>) {
-        if cfg!(windows) {
-            let text = RichText::new("本机被控将在后续版本提供。").size(13.0).color(palette(ui).muted);
-            row(
-                ui,
-                |ui| {
-                    ui.label(text);
-                },
-                |_| {},
-            );
-            return;
-        }
-        match self.host {
+        match &self.host {
             None => row(ui, |ui| busy_line(ui, "正在检查…"), |_| {}),
             Some(status) => host_status_rows(ui, status, actions),
         }
@@ -326,7 +312,7 @@ impl HomeUi {
     }
 
     fn host_buttons(&self, ui: &mut Ui, actions: &mut Vec<HomeAction>) {
-        let running = self.host.is_some_and(|s| s.running);
+        let running = self.host.as_ref().is_some_and(|s| s.running);
         let ready = !self.host_busy;
         let (mut op, mut refresh) = (None, false);
         row(
@@ -375,20 +361,15 @@ fn submitted(ui: &Ui, field: &egui::Response) -> bool {
     field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
-fn host_status_rows(ui: &mut Ui, s: HostStatus, actions: &mut Vec<HomeAction>) {
-    let fix = Some("打开系统设置");
-    status_row(ui, "后台服务", s.running, ("运行中", "未运行"), None);
-    divider(ui);
-    if status_row(ui, "录屏与系统录音", s.screen, ("已允许", "未允许"), fix) {
-        actions.push(HomeAction::OpenSettings(SettingsPane::ScreenRecording));
-    }
-    divider(ui);
-    if status_row(ui, "辅助功能", s.accessibility, ("已允许", "未允许"), fix) {
-        actions.push(HomeAction::OpenSettings(SettingsPane::Accessibility));
-    }
-    divider(ui);
-    if status_row(ui, "远程登录（SSH）", s.remote_login, ("已开启", "未开启"), fix) {
-        actions.push(HomeAction::OpenSettings(SettingsPane::RemoteLogin));
+fn host_status_rows(ui: &mut Ui, s: &HostStatus, actions: &mut Vec<HomeAction>) {
+    for (i, check) in s.checks.iter().enumerate() {
+        if i > 0 {
+            divider(ui);
+        }
+        let fix = check.fix.map(|_| "打开系统设置");
+        if status_row(ui, check.name, check.ok, check.words, fix) {
+            actions.extend(check.fix.map(HomeAction::OpenSettings));
+        }
     }
 }
 

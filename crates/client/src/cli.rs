@@ -377,6 +377,7 @@ mod tests {
     }
 
     /// A shell must read the quoted word back as exactly the original text.
+    #[cfg(unix)]
     #[test]
     fn single_quoting_round_trips_through_sh() {
         for text in ["plain", "it's", "'", "a''b", "$HOME \"x\" `id` \\n"] {
@@ -390,6 +391,7 @@ mod tests {
     }
 
     /// With no host app at either location the script exits 127 with a message.
+    #[cfg(unix)]
     #[test]
     fn script_reports_missing_host_app() {
         let home = tempfile::tempdir().unwrap();

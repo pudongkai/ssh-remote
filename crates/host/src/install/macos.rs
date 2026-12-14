@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use sshr_proto::paths;
 
+use super::{output_text, remove_file_if_present, xml_escape};
 use crate::server;
 
 pub const LABEL: &str = "com.sshr.host";
@@ -128,17 +129,6 @@ fn is_read_only(path: &Path) -> bool {
     }
 }
 
-fn remove_file_if_present(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => {
-            tracing::info!(file = %path.display(), "removed");
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
-    }
-}
-
 /// Only a socket: never delete a regular file someone put at that path.
 fn remove_stale_socket(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
@@ -207,21 +197,6 @@ pub fn render_plist(exe: &Path, args: &[&str], log_dir: &Path) -> String {
 </plist>
 "#
     )
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// State parsed from `launchctl print`.
@@ -329,27 +304,9 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<Output> {
     Command::new(program).args(args).output().with_context(|| format!("run {program}"))
 }
 
-fn output_text(out: &Output) -> String {
-    let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.trim().is_empty() {
-        if !text.is_empty() {
-            text.push_str("; ");
-        }
-        text.push_str(err.trim());
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn escapes_xml_special_characters() {
-        assert_eq!(xml_escape(r#"a&b<c>"d'"#), "a&amp;b&lt;c&gt;&quot;d&apos;");
-        assert_eq!(xml_escape("/Applications/中文 app"), "/Applications/中文 app");
-    }
 
     /// plutil validation lives in tests/install_plist.rs: spawning processes
     /// here would race with the socket tests that check for leaked listeners.

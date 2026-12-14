@@ -110,7 +110,12 @@ fn native_platform() -> Arc<dyn Platform> {
     Arc::new(crate::macos::MacPlatform::new())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn native_platform() -> Arc<dyn Platform> {
+    Arc::new(crate::windows::WinPlatform::new())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn native_platform() -> Arc<dyn Platform> {
     tracing::warn!("no native platform for this OS, using fake capture");
     Arc::new(FakePlatform::default())
