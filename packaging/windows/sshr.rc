@@ -1,0 +1,39 @@
+// Resources linked into both Windows executables (sshr.exe, SSHRemote.exe)
+// by crates/client/build.rs. VERSION_STR ("0.2.1") and VERSION_NUM (0,2,1,0)
+// come from CARGO_PKG_VERSION. Numeric constants stand in for the Windows SDK
+// headers so the file compiles without them.
+
+// The first icon group is what Explorer, the taskbar and shortcuts show.
+1 ICON "../icons/Client.ico"
+
+// RT_MANIFEST (24), CREATEPROCESS_MANIFEST_RESOURCE_ID (1).
+1 24 "sshr.manifest"
+
+1 VERSIONINFO
+FILEVERSION VERSION_NUM
+PRODUCTVERSION VERSION_NUM
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0x0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        // U.S. English, Unicode code page.
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "SSH Remote"
+            VALUE "FileDescription", "SSH Remote"
+            VALUE "FileVersion", VERSION_STR
+            VALUE "InternalName", "sshr"
+            VALUE "LegalCopyright", "SSH Remote"
+            VALUE "ProductName", "SSH Remote"
+            VALUE "ProductVersion", VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

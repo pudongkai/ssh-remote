@@ -1,7 +1,6 @@
 //! Command line options and the transport command they produce.
 
-use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
 use sshr_proto::{Os, Quality};
@@ -179,7 +178,7 @@ impl Args {
     fn ssh_program(&self) -> String {
         match &self.ssh_program {
             Some(program) => program.clone(),
-            None if cfg!(windows) => windows_ssh_program(std::env::var_os("SystemRoot").as_deref(), Path::is_file),
+            None if cfg!(windows) => windows_ssh_program(&windows_ssh_candidates(), Path::is_file),
             None => "ssh".into(),
         }
     }
@@ -240,13 +239,21 @@ fn local_shell_command(cmd: &str, os: Os) -> TransportCommand {
     }
 }
 
-/// The system's own OpenSSH client when installed; other copies earlier in
-/// PATH (such as Git for Windows') use different configuration locations.
-fn windows_ssh_program(system_root: Option<&OsStr>, exists: impl Fn(&Path) -> bool) -> String {
-    let system = system_root.map(|root| Path::new(root).join("System32").join("OpenSSH").join("ssh.exe"));
-    match system {
-        Some(path) if exists(&path) => path.to_string_lossy().into_owned(),
-        _ => "ssh.exe".into(),
+/// Microsoft's OpenSSH clients, newest first: the separately installed one
+/// (`winget install Microsoft.OpenSSH.Preview`), then the system's own.
+fn windows_ssh_candidates() -> Vec<PathBuf> {
+    let program_files = std::env::var_os("ProgramFiles").map(|dir| Path::new(&dir).join("OpenSSH").join("ssh.exe"));
+    let system = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("System32").join("OpenSSH").join("ssh.exe"));
+    program_files.into_iter().chain(system).collect()
+}
+
+/// The first of `candidates` that exists, else `ssh.exe` from PATH. Other
+/// copies earlier in PATH (such as Git for Windows') use different
+/// configuration locations, so Microsoft's builds come first.
+fn windows_ssh_program(candidates: &[PathBuf], exists: impl Fn(&Path) -> bool) -> String {
+    match candidates.iter().find(|path| exists(path)) {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None => "ssh.exe".into(),
     }
 }
 
@@ -347,12 +354,14 @@ mod tests {
     }
 
     #[test]
-    fn windows_ssh_prefers_the_system_openssh() {
-        let root = OsStr::new("C:/Windows");
-        let system = Path::new("C:/Windows").join("System32").join("OpenSSH").join("ssh.exe");
-        assert_eq!(windows_ssh_program(Some(root), |p| p == system), system.to_string_lossy());
-        assert_eq!(windows_ssh_program(Some(root), |_| false), "ssh.exe");
-        assert_eq!(windows_ssh_program(None, |_| true), "ssh.exe");
+    fn windows_ssh_prefers_microsoft_openssh_in_order() {
+        let newer = PathBuf::from("C:/Program Files/OpenSSH/ssh.exe");
+        let system = PathBuf::from("C:/Windows/System32/OpenSSH/ssh.exe");
+        let candidates = [newer.clone(), system.clone()];
+        assert_eq!(windows_ssh_program(&candidates, |_| true), newer.to_string_lossy());
+        assert_eq!(windows_ssh_program(&candidates, |p| p == system), system.to_string_lossy());
+        assert_eq!(windows_ssh_program(&candidates, |_| false), "ssh.exe");
+        assert_eq!(windows_ssh_program(&[], |_| true), "ssh.exe");
     }
 
     #[test]

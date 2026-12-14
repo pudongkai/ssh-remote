@@ -47,6 +47,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+# Only used for Windows targets (see build.rs).
+embed-resource = "3.0.12"
+
 [dev-dependencies]
 sshr-proto = { workspace = true, features = ["test-support"] }
 sshr-clipboard = { path = "../clipboard", features = ["test-support"] }

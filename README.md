@@ -1,13 +1,14 @@
-# sshr：只走 SSH 的 macOS 远程桌面
+# sshr：只走 SSH 的远程桌面（macOS / Windows）
 
-在控制端执行 `sshr user@host`，弹出窗口实时显示被控 Mac 的屏幕，可以用键盘鼠标操作，两端剪贴板双向同步。
+在控制端执行 `sshr user@host`，弹出窗口实时显示被控电脑（Mac 或 Windows）的屏幕，可以用键盘鼠标操作，两端剪贴板双向同步。
 
 - 认证和加密全部交给系统 `ssh`：复用 `~/.ssh/config`、密钥、ssh-agent、ProxyJump。
-- 被控端不监听任何 TCP 端口，只有一个仅当前用户可访问的 Unix socket（`~/Library/Application Support/sshr/host.sock`，权限 0600）。
-- 画面：ScreenCaptureKit 采集 + openh264 软件编码。画质分标准 / 高清 / 原画三档（默认高清），帧率可选 15 / 30 / 60 fps（默认 30）。连接中在屏幕顶部菜单栏的“设置”菜单里随时切换，不用重连；窗口标题显示当前画质和实际帧率。
+- 被控端不监听任何 TCP 端口，只有一个仅当前用户可访问的本机通道：Mac 上是 Unix socket（`~/Library/Application Support/sshr/host.sock`，权限 0600），Windows 上是只允许本人连接的命名管道（`\\.\pipe\sshr-host-<用户 SID>`）。
+- 画面：Mac 上 ScreenCaptureKit 采集 + 硬件编码，Windows 上 DXGI Desktop Duplication 采集 + openh264 软件编码。画质分标准 / 高清 / 原画三档（默认高清），帧率可选 15 / 30 / 60 fps（默认 30）。连接中在 Mac 屏幕顶部菜单栏的“设置”菜单或主界面里随时切换，不用重连；窗口标题显示当前画质和实际帧率。
 - 键鼠：移动、点击、双击、拖拽、滚轮、键盘（含中文输入，由被控端输入法处理）。
 - 剪贴板：文本和图片双向同步，单次上限 32 MB。
-- 只有一个 app：`SSHRemote.app`，控制端和被控端都装它，从 Finder 打开是一个主界面：连接其他 Mac、设置默认画质和帧率、查看并启用本机被控。
+- 只有一个 app：Mac 上是 `SSHRemote.app`，Windows 上是 `SSHRemote.exe`（另有命令行用的 `sshr.exe`），控制端和被控端都装它，打开是一个主界面：连接其他电脑、设置默认画质和帧率、查看并启用本机被控。Mac 和 Windows 可以互相控制。
+- 两端都要用同一版本：本版本协议升到 v3，和 0.2.x 不能互连，Mac 用户也要两端一起升级。
 
 ## 架构
 
@@ -29,7 +30,7 @@
 
 sshd 拉起的进程不在图形会话里，也拿不到屏幕录制、辅助功能权限，所以被控端常驻一个已授权的服务（`sshr host serve`），ssh 只运行一个把 stdio 转到本地 socket 的小命令（`sshr host bridge`）。两端是同一个可执行文件 `sshr`，`sshr host ...` 是被控端的功能；服务直接运行 app 的主程序，所以授权记在 `SSHRemote` 名下。
 
-## 安装（dmg）
+## macOS 安装（dmg）
 
 打开 `sshr-<版本>-macos-<架构>.dmg`，里面有 `SSHRemote.app`、`Applications` 快捷方式和 `使用说明.txt`。把 `SSHRemote.app` 拖到 `Applications` 上即可，控制端和被控端都装这一个。
 
@@ -107,13 +108,99 @@ sshr --quality standard --fps 20 --ssh-option Port=2222 user@host
 | `--quality Q` | high | 清晰度：`standard`（宽度上限 1920）、`high`（2560，码率更高）、`original`（原始分辨率，最宽 4096，码率最高）。连接中可在“设置”菜单切换 |
 | `--fps N` | 30 | 帧率，最高 60。连接中可在“设置”菜单切换 |
 | `--remote-cmd CMD` | 见下 | 被控端执行 `CMD bridge`，例如 `'~/bin/sshr host'` |
+| `--remote-os OS` | auto | 被控端系统：`auto`、`macos`、`windows`。auto 时用上次连接记住的系统，没有记录就先按 Mac 试，失败后按 Windows 再连一次 |
+| `--ssh-program PATH` | ssh | 使用的 ssh 程序。Windows 上依次找 `%ProgramFiles%\OpenSSH\ssh.exe`（单独安装的新版）、`%SystemRoot%\System32\OpenSSH\ssh.exe`，都没有再按 PATH 找 `ssh.exe` |
 | `--ssh-option OPT` | — | 传给 ssh 的 `-o OPT`，可重复 |
 | `--command CMD` | — | 不用 ssh，改为运行这条 shell 命令，用它的 stdio 传输（调试用） |
 | `--headless --frames N` | — | 不开窗口，解码 N 帧后退出（测试连通性用） |
 
-不传 `--remote-cmd` 时，被控端依次查找 `/Applications/SSHRemote.app` 和 `~/Applications/SSHRemote.app`，执行其中的 `sshr host bridge`，都没有就报“被控端未安装 SSHRemote.app”。这条命令用 `/bin/sh -c` 执行，被控端登录 shell 是 fish、zsh 都可以。stdin 不是终端时 ssh 自动加 `-o BatchMode=yes`。
+不传 `--remote-cmd` 时，Mac 被控端依次查找 `/Applications/SSHRemote.app` 和 `~/Applications/SSHRemote.app`，执行其中的 `sshr host bridge`，都没有就报“被控端未安装 SSHRemote.app”。这条命令用 `/bin/sh -c` 执行，被控端登录 shell 是 fish、zsh 都可以。stdin 不是终端时 ssh 自动加 `-o BatchMode=yes`。Windows 被控端见下面的 [Windows](#windows) 一节。
 
 窗口标题显示往返延迟和帧率。连接断开会提示后退出，重新执行命令即可。日志级别用 `RUST_LOG` 控制，例如 `RUST_LOG=debug sshr user@host`。
+
+## Windows
+
+支持 Windows 10 / 11（x64）。Windows 电脑既可以控制别的电脑，也可以被控制。
+
+### 安装
+
+两种包内容相同，任选一种：
+
+- `sshr-<版本>-windows-x64-setup.exe`：安装包，**不需要管理员权限**，装到 `%LOCALAPPDATA%\Programs\SSHRemote`（不能改位置），在开始菜单添加“SSHRemote”，在“设置 → 应用 → 已安装的应用”里可以卸载。升级时直接运行新版安装包：它会先停掉旧的被控服务再替换文件，之前启用过被控的话装完自动重新启用。安装前请关掉 SSHRemote 的窗口。
+- `sshr-<版本>-windows-x64.zip`：便携包，里面是一个 `SSHRemote` 文件夹。只当控制端用可以解压到任何地方；要当被控端，必须解压到 `%LOCALAPPDATA%\Programs\`（即得到 `%LOCALAPPDATA%\Programs\SSHRemote\sshr.exe`），因为控制端是按这个固定位置启动被控程序的。
+
+文件夹里有两个程序，代码相同：
+
+| 文件 | 用途 |
+| --- | --- |
+| `SSHRemote.exe` | 图形程序：开始菜单打开的主界面、计划任务里运行的被控服务。从资源管理器打开不会弹黑框 |
+| `sshr.exe` | 命令行程序：`sshr.exe user@host`、sshd 调用的 `sshr.exe host bridge`、ssh 调用的密码助手 |
+
+**“Windows 已保护你的电脑”**：安装包和程序没有代码签名，从浏览器下载后第一次运行会被 SmartScreen 拦下，点“更多信息”→“仍要运行”即可；也可以先在文件“属性”里勾选“解除锁定”。截屏加键鼠注入的程序容易被杀毒软件误报，需要时把安装目录加入白名单。
+
+### 控制端
+
+开始菜单打开“SSHRemote”，用法和 Mac 相同：输入 `user@host` 连接，最近连接、默认画质与帧率、记住密码都在主界面。
+
+- 优先用单独安装的 `%ProgramFiles%\OpenSSH\ssh.exe`，没有就用系统自带的 `%SystemRoot%\System32\OpenSSH\ssh.exe`（Windows 10 1809 起默认安装），读的是 `%USERPROFILE%\.ssh\config`、`%USERPROFILE%\.ssh\known_hosts`。没有时按 PATH 找 `ssh.exe`，可以用 `--ssh-program` 指定。
+- 勾选“记住密码”时，密码存到 **Windows 凭据管理器**（普通凭据，名称以 `SSH Remote (ssh password)/` 开头），删除规则和 Mac 的钥匙串相同。
+- 画面窗口没有菜单栏（避免 Alt 键被本机菜单截走），画质和帧率在主界面调整，对当前连接即时生效。
+- 关闭主界面就退出程序（有连接时先断开）。重复打开会把已打开的主界面带到前台。
+- 跨系统连接时默认交换 Ctrl 和 Cmd/Win：Mac 控制 Windows 时按 Cmd+C 复制，Windows 控制 Mac 时按 Ctrl+C 复制；主界面可按主机关闭。
+- 命令行：
+
+```bat
+%LOCALAPPDATA%\Programs\SSHRemote\sshr.exe user@host
+%LOCALAPPDATA%\Programs\SSHRemote\sshr.exe --remote-os windows --quality standard pc-office
+```
+
+**Windows 10 自带 OpenSSH 的限制**：Windows 10 自带的 ssh 是 7.7 / 8.1 版，不支持 `SSH_ASKPASS_REQUIRE`，在主界面里用密码登录、首次连接确认主机指纹可能不可用。这时可以：
+
+1. 改用密钥登录（`ssh-keygen` 生成后把公钥加到被控端），首次连接先在终端里执行一次 `ssh user@host` 确认指纹；或者
+2. 升级 OpenSSH：`winget install Microsoft.OpenSSH.Preview`（装到 `C:\Program Files\OpenSSH`），SSHRemote 会优先用这个新版。Windows 11 自带的 8.6 / 9.5 版没有这个问题。
+
+### 被控端（被远程控制的 Windows 电脑）
+
+前提（需要管理员做一次）：
+
+1. **安装 OpenSSH 服务器**：设置 → 系统 → 可选功能 → 添加功能 → “OpenSSH 服务器”。
+2. **让 sshd 自动启动**：打开“服务”（`services.msc`），把 “OpenSSH SSH Server” 的启动类型设为“自动”并启动；或在管理员 PowerShell 里：
+
+   ```powershell
+   Set-Service sshd -StartupType Automatic
+   Start-Service sshd
+   ```
+
+3. **管理员账户的公钥位置**：被控用户是管理员组成员时，Win32-OpenSSH 默认只读 `C:\ProgramData\ssh\administrators_authorized_keys`，**不读**用户目录下的 `.ssh\authorized_keys`。把公钥放进这个文件，并只允许 Administrators 和 SYSTEM 访问：
+
+   ```powershell
+   Add-Content C:\ProgramData\ssh\administrators_authorized_keys "<公钥内容>"
+   icacls C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F"
+   ```
+
+   普通用户照常用 `%USERPROFILE%\.ssh\authorized_keys`。
+
+然后由被控用户自己（不需要管理员）打开 SSHRemote，在“本机被控”里点“启用被控”。它会建一个计划任务 `SSHRemote Host (<用户名>)`，立即启动被控服务，以后**每次登录自动启动**，意外退出时 1 分钟内自动拉起；点“停止被控”会删除这个计划任务。也可以在命令行执行：
+
+```bat
+%LOCALAPPDATA%\Programs\SSHRemote\sshr.exe host install     & rem 安装并启动服务
+%LOCALAPPDATA%\Programs\SSHRemote\sshr.exe host check       & rem 打印会话、桌面、显示器信息
+%LOCALAPPDATA%\Programs\SSHRemote\sshr.exe host uninstall   & rem 停止并删除计划任务
+```
+
+服务日志在 `%LOCALAPPDATA%\sshr\logs\sshr-host.log`；计划任务启动失败的记录在“任务计划程序”里该任务的“历史记录”。
+
+控制端连接 Windows 时，远端执行的是 `.\AppData\Local\Programs\SSHRemote\sshr.exe host bridge`（sshd 执行远端命令时的工作目录是用户主目录）。程序装在别处时用 `--remote-cmd '<路径>\sshr.exe host'`。远端是 Mac 还是 Windows 由控制端自动判断并记住（第一次连接 Windows 主机时多一次 ssh 登录），也可以用 `--remote-os windows` 直接指定；被控端的默认 shell 是 cmd 或 PowerShell 都可以。
+
+**限制**：
+
+- 被控用户必须**登录在这台电脑的桌面上**。通过远程桌面（RDP）登录的会话、断开的远程桌面会话、只开机没登录的状态都看不到画面；用远程桌面连过之后，要回到这台电脑前重新登录一次。
+- 锁屏界面、UAC 提示（安全桌面）、以管理员身份运行的窗口无法远程操作；画面停在 UAC 或锁屏时，控制端标题会提示。
+- 虚拟机里只有“基本显示适配器”、或者笔记本双显卡时，截屏可能失败（黑屏），`sshr.exe host check` 和服务日志里有原因。
+
+### 卸载
+
+安装包装的：“设置 → 应用 → 已安装的应用 → SSH Remote → 卸载”，它会先执行 `sshr.exe host uninstall` 停止并删除计划任务，再删除程序文件、开始菜单快捷方式和卸载项。zip 版：先执行 `sshr.exe host uninstall`，再删除文件夹。日志 `%LOCALAPPDATA%\sshr\logs`、设置 `%APPDATA%\sshr\client.conf` 保留，需要时手动删除；凭据管理器里记住的密码在“最近连接”里移除主机时删除。
 
 ## 从源码构建
 
@@ -129,6 +216,16 @@ scripts/package.sh             # 生成 dist/sshr-<版本>-macos-<架构>.dmg �
 - app 图标在 `packaging/icons/`：用的是 `Client.icns`（由 1024px 的 `Client.png` 生成，用 `scripts/make-icons.sh` 重新生成），构建时拷到 `Contents/Resources/AppIcon.icns`，dmg 卷图标也用它（需要 `SetFile`，没有就保留默认图标）。
 - Info.plist 模板：`packaging/Info.plist.in`（`com.sshr.remote`）。
 - dmg 只包含构建机的 CPU 架构（`uname -m`）。
+
+**Windows 包**（在 Mac 上交叉编译出包，需要 `cargo install cargo-xwin`、`brew install llvm makensis`）：
+
+```sh
+scripts/check-windows.sh       # Windows 目标的 cargo check + clippy
+scripts/package-windows.sh     # 生成 dist/sshr-<版本>-windows-x64-setup.exe、.zip 和各自的 .sha256
+```
+
+- 图标 `packaging/icons/Client.ico` 由 `Client.png` 生成（`scripts/make-icons.sh --ico-only`）；`packaging/windows/` 里是资源脚本 `sshr.rc`（图标、版本信息）、清单 `sshr.manifest`（高 DPI、Common Controls v6、UTF-8）和 NSIS 脚本 `installer.nsi`。资源由 `crates/client/build.rs` 用 `llvm-rc` 编进两个 exe；没有 `llvm-rc` 时只给警告、不带资源，`package-windows.sh` 会检查并拒绝出包。
+- 只出 x86_64 包。`--sign` 用环境变量 `SSHR_WINDOWS_SIGN_COMMAND` 指定的命令（按 `<命令> <文件>` 调用，原地签名，例如包装 `jsign` 使用 Azure Trusted Signing）给两个 exe 和安装包签名；默认不签名。
 
 **签名**：屏幕录制、辅助功能的授权绑定在代码签名上。为了重新构建后不用重新授权，app 用固定证书签名，按以下顺序选择：
 

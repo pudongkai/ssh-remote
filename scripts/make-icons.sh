@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Regenerates packaging/icons/Client.icns from scripts/make-icons.swift.
-# The .icns files are checked in, so builds don't need to run this.
+# Regenerates packaging/icons/Client.{png,icns,ico} from scripts/make-icons.swift.
+# The generated files are checked in, so builds don't need to run this.
+#   scripts/make-icons.sh            everything
+#   scripts/make-icons.sh --ico-only only Client.ico, from the checked-in Client.png
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -23,5 +25,22 @@ make_icns() {
     echo "==> $OUT/$name.icns" >&2
 }
 
+# Windows icon: the sizes Explorer, the taskbar and the Start menu pick from,
+# packed as PNG entries by make-ico.py.
+make_ico() {
+    local name="$1"
+    local master="$OUT/$name.png" pngs=()
+    for px in 16 24 32 48 64 128 256; do
+        sips -z "$px" "$px" "$master" --out "$TMP/$name-$px.png" >/dev/null
+        pngs+=("$TMP/$name-$px.png")
+    done
+    python3 "$ROOT/scripts/make-ico.py" "$OUT/$name.ico" "${pngs[@]}"
+    echo "==> $OUT/$name.ico" >&2
+}
+
 mkdir -p "$OUT"
-make_icns Client
+case "${1:-}" in
+    "") make_icns Client; make_ico Client ;;
+    --ico-only) make_ico Client ;;
+    *) echo "usage: $0 [--ico-only]" >&2; exit 2 ;;
+esac
