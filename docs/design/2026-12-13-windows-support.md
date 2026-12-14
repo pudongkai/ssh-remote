@@ -618,12 +618,13 @@ Windows 没有全局菜单栏，muda 在 Windows 上是把菜单栏挂到某个�
   - 完成标准：`to_absolute`、滚轮折算、按键记录单测通过；macOS 原有 `input_state` 测试迁移后全过。【真机】Mac → Windows：移动、单击、双击、右键、拖拽窗口、纵横滚动方向正确；中英文输入（被控端输入法）；Cmd+C/V 复制粘贴、Cmd+A、Option+Tab 之外的 Alt 组合；多显示器（含左侧负坐标、不同缩放）点击位置准确；控制端窗口失焦后被控端无卡键；Windows → Windows 同样检查一遍。
   - 验证：`cargo clippy --workspace --all-targets -- -D warnings` 通过；`TMPDIR=/tmp cargo test --workspace` 全过（host lib 含 `input_common` 6、`macos::input_state` 3、`windows::input` 6）；`scripts/check-windows.sh`（整个 workspace）通过；`cargo xwin test --workspace --no-run` 通过。改动：`host/src/input_common.rs`（新，从 `macos/input_state.rs` 移出 `DisplayRect`、`normalized_to_global`、`ScrollAccumulator`、`InputState`）、`macos/{input,input_state}.rs`（只改调用方式）、`windows/input.rs`（`to_absolute`、`WheelConverter`、扫描码，所有平台编译）、`windows/input/sendinput.rs`（`WinInjector`）、`windows/{mod,platform,power}.rs`。与方案的出入：`to_absolute` 用 `ceil(offset*65536/w)`（上限 65535），保证 Windows 截断后落回原像素；`release_all` 按 mac 实际顺序（鼠标按键 → 普通键 → 修饰键）一次 `SendInput` 发出；横向滚轮取反；显示器变化时最多 2 秒内重新取坐标。方案外：mac 的 `MacInjector` 在会话期间改分辨率/排列后不更新坐标范围（未改）。
 
-- [~] 阶段9：Win32 剪贴板
+- [x] 阶段9：Win32 剪贴板
   - 目标：`WinClipboard` 后端，Windows 两端的文本和图片同步。
   - 改动文件：`crates/clipboard/src/windows.rs`（新）、`clipboard/src/{lib,native,test_support}.rs`、`clipboard/Cargo.toml`。
   - 完成标准：CRLF 转换、DIB↔PNG 单测在 Mac 上通过；macOS 剪贴板测试不变。【真机】Mac ↔ Windows、Windows ↔ Windows：中文文本双向 1 秒内同步；Windows 截图工具截图、浏览器复制图片能在 Mac 粘贴；Mac 截图能粘贴到 Windows 的画图和微信；5 MB 图片传输期间画面不停顿；`#[ignore]` 的剪贴板读写测试在 Windows 上手动执行通过。
+  - 验证：`cargo clippy --workspace --all-targets -- -D warnings` 通过；`TMPDIR=/tmp cargo test --workspace` 全过（clipboard 26 个，含 dib 10、newline 3、`FakeClipboard::shared`、`busy_read_is_retried_and_other_errors_are_not`；macOS 剪贴板测试未改）；`scripts/check-windows.sh`（整个 workspace）通过；`cargo xwin test --workspace --no-run` 通过。改动：`clipboard/src/windows.rs`（`WinClipboard`，仅消息窗口、`OpenClipboard` 重试、"PNG"/`CF_DIBV5`/`CF_DIB`、两个只在 Windows 编译的 `#[ignore]` 读写测试）、`dib.rs`、`newline.rs`（纯函数，Windows 与测试构建编译）、`native.rs`（Windows 分支；`SSHR_PASTEBOARD` 时用进程内 `FakeClipboard::shared`）、`backend.rs`/`engine.rs`（新增 `ClipboardBusy`，读取时剪贴板忙不更新 `seen_count`，下一轮重读）、`test_support.rs`、`Cargo.toml`、client `tests/headless.rs`。Windows 控制端经 `spawn_native` 自动使用 `WinClipboard`。不支持 16/8 位 DIB；写入时剪贴板忙仍按原逻辑放弃这一份。
 
-- [ ] 阶段10：打包、图标与文档
+- [~] 阶段10：打包、图标与文档
   - 目标：在 Mac 上产出 Windows 安装包和 zip；README 增加 Windows 章节。
   - 改动文件：`scripts/package-windows.sh`（新）、`scripts/make-icons.sh`、`scripts/make-ico.py`（新）、`packaging/icons/Client.ico`（新）、`packaging/windows/{sshr.rc,sshr.manifest,installer.nsi}`（新）、`crates/client/build.rs`（新）、`README.md`、`.gitignore`。
   - 完成标准：`scripts/package-windows.sh` 生成 `dist/sshr-<版本>-windows-x64-setup.exe`、`.zip` 和 `.sha256`；`llvm-readobj --coff-resources` 显示两个 exe 都有图标和清单；`bash -n scripts/*.sh` 通过；macOS 的 `scripts/package.sh` 不受影响。【真机】安装包在普通用户下无需管理员即可安装、开始菜单图标正常、卸载干净（任务、文件、卸载项）；覆盖安装升级后服务指向新版本。

@@ -19,6 +19,9 @@ fn headless_decodes_frames_from_fake_host() {
     let pasteboard = sshr_clipboard::test_support::TestPasteboard::new("headless");
     #[cfg(target_os = "macos")]
     cmd.env(sshr_clipboard::PASTEBOARD_ENV, &pasteboard.name);
+    // Windows: a named clipboard is in-process memory, never the system one.
+    #[cfg(windows)]
+    cmd.env(sshr_clipboard::PASTEBOARD_ENV, "sshr-test-headless");
     let status = cmd
         .args(["--headless", "--frames", "60", "--command", &command])
         .stdin(Stdio::null())
@@ -37,6 +40,9 @@ fn headless_decodes_frames_from_sshr_host_subcommand() {
     let pasteboard = sshr_clipboard::test_support::TestPasteboard::new("headless-merged");
     #[cfg(target_os = "macos")]
     cmd.env(sshr_clipboard::PASTEBOARD_ENV, &pasteboard.name);
+    // Windows: a named clipboard is in-process memory, never the system one.
+    #[cfg(windows)]
+    cmd.env(sshr_clipboard::PASTEBOARD_ENV, "sshr-test-headless");
     let status = cmd
         .args(["--headless", "--frames", "30", "--command", &command])
         .stdin(Stdio::null())

@@ -10,6 +10,19 @@ pub struct ClipboardContent {
     pub data: Vec<u8>,
 }
 
+/// Returned (inside `anyhow::Error`) when another program holds the clipboard.
+/// The read is retried on the next poll instead of dropping the change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardBusy;
+
+impl std::fmt::Display for ClipboardBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("clipboard is held by another program")
+    }
+}
+
+impl std::error::Error for ClipboardBusy {}
+
 /// Access to one clipboard. Methods take `&mut self` so fakes can record calls.
 pub trait ClipboardBackend {
     /// Counter that changes whenever the clipboard contents change.

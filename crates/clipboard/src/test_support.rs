@@ -1,10 +1,12 @@
-//! Helpers for tests: an in-memory clipboard and synthetic PNG images.
+//! Helpers for tests: an in-memory clipboard and synthetic PNG images. Also
+//! the clipboard Windows uses when `SSHR_PASTEBOARD` names a private one.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use anyhow::{bail, Result};
 
-use crate::backend::ClipboardBackend;
+use crate::backend::{ClipboardBackend, ClipboardBusy};
 
 #[derive(Default)]
 struct FakeState {
@@ -13,6 +15,9 @@ struct FakeState {
     png: Option<Vec<u8>>,
     writes: usize,
     fail_writes: bool,
+    /// Reads left to fail, and whether they fail as [`ClipboardBusy`].
+    failing_reads: usize,
+    busy_reads: bool,
 }
 
 /// In-memory clipboard. Clones share state, so a test can keep a handle to a
@@ -21,6 +26,13 @@ struct FakeState {
 pub struct FakeClipboard(Arc<Mutex<FakeState>>);
 
 impl FakeClipboard {
+    /// The process-wide in-memory clipboard called `name`, created on first use.
+    pub fn shared(name: &str) -> Self {
+        static SHARED: OnceLock<Mutex<HashMap<String, FakeClipboard>>> = OnceLock::new();
+        let mut map = SHARED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(name.to_owned()).or_default().clone()
+    }
+
     fn state(&self) -> MutexGuard<'_, FakeState> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -50,6 +62,26 @@ impl FakeClipboard {
         self.state().fail_writes = fail;
     }
 
+    /// Makes the next `count` reads fail, as [`ClipboardBusy`] when `busy`.
+    pub fn fail_reads(&self, count: usize, busy: bool) {
+        let mut s = self.state();
+        s.failing_reads = count;
+        s.busy_reads = busy;
+    }
+
+    /// Consumes one pending read failure, if any.
+    fn read_failure(&self) -> Result<()> {
+        let mut s = self.state();
+        if s.failing_reads == 0 {
+            return Ok(());
+        }
+        s.failing_reads -= 1;
+        if s.busy_reads {
+            return Err(ClipboardBusy.into());
+        }
+        bail!("fake read failure")
+    }
+
     fn write(&mut self, text: Option<&str>, png: Option<&[u8]>) -> Result<()> {
         if self.state().fail_writes {
             bail!("fake write failure");
@@ -66,6 +98,7 @@ impl ClipboardBackend for FakeClipboard {
     }
 
     fn read_png(&mut self) -> Result<Option<Vec<u8>>> {
+        self.read_failure()?;
         Ok(self.png())
     }
 
@@ -126,5 +159,20 @@ impl TestPasteboard {
 impl Drop for TestPasteboard {
     fn drop(&mut self) {
         self.pb.release_globally();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_clipboards_are_per_name() {
+        let a = FakeClipboard::shared("unit-shared-a");
+        let mut a2 = FakeClipboard::shared("unit-shared-a");
+        let b = FakeClipboard::shared("unit-shared-b");
+        a.set(Some("x"), None);
+        assert_eq!(a2.read_text().unwrap().as_deref(), Some("x"));
+        assert_eq!(b.text(), None);
     }
 }

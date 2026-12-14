@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use sshr_proto::{ClipboardAssembler, ClipboardChunk, ClipboardData, MAX_CLIPBOARD_LEN};
 
-use crate::backend::{read_content, write_content, ClipboardBackend, ClipboardContent};
+use crate::backend::{read_content, write_content, ClipboardBackend, ClipboardBusy, ClipboardContent};
 
 /// Decides what to send and applies what arrives, for one clipboard.
 ///
@@ -40,8 +40,17 @@ impl<B: ClipboardBackend> SyncEngine<B> {
         if count == self.seen_count {
             return None;
         }
+        let read = read_content(&mut self.backend);
+        if let Err(e) = &read {
+            if e.is::<ClipboardBusy>() {
+                // Keep the old count so the next poll reads this change again.
+                tracing::debug!(change_count = count, "clipboard busy, retrying next poll");
+                return None;
+            }
+        }
+        // Other outcomes, errors included, consume the change so bad data is not reread.
         self.seen_count = count;
-        let content = match read_content(&mut self.backend) {
+        let content = match read {
             Ok(Some(content)) => content,
             Ok(None) => {
                 tracing::debug!(change_count = count, "clipboard changed but holds no text or image");
@@ -140,6 +149,20 @@ mod tests {
         assert_eq!(engine.poll(), None, "same change count is reported once");
         fake.set(Some("newer"), None);
         assert_eq!(engine.poll().unwrap().seq, 2);
+    }
+
+    #[test]
+    fn busy_read_is_retried_and_other_errors_are_not() {
+        let (fake, mut engine) = engine();
+        fake.set(Some("copied"), None);
+        fake.fail_reads(1, true);
+        assert_eq!(engine.poll(), None, "busy clipboard is skipped this round");
+        assert_eq!(engine.poll(), Some(data(1, ClipboardKind::Text, b"copied")));
+
+        fake.set(Some("broken"), None);
+        fake.fail_reads(1, false);
+        assert_eq!(engine.poll(), None);
+        assert_eq!(engine.poll(), None, "a non-busy failure is not reread");
     }
 
     #[test]

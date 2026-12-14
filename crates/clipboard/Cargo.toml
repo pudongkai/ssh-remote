@@ -1,6 +1,6 @@
 [package]
 name = "sshr-clipboard"
-description = "Clipboard sync for sshr: change polling, loop prevention and the macOS pasteboard backend"
+description = "Clipboard sync for sshr: change polling, loop prevention and the macOS and Windows clipboard backends"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,6 +20,18 @@ png = { version = "0.17", optional = true }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSBitmapImageRep", "NSImageRep"] }
+
+[target.'cfg(windows)'.dependencies]
+# Windows converts between DIB and PNG, so png is always needed there.
+png = "0.17"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 png = "0.17"

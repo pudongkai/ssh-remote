@@ -7,20 +7,29 @@
 //! interface both binaries use; [`NativeClipboard`] implements it on the pasteboard.
 
 mod backend;
+#[cfg(any(windows, test))]
+mod dib;
 mod engine;
 #[cfg(target_os = "macos")]
 mod macos;
 mod native;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(windows, test))]
+mod newline;
+// Windows always builds it: `SSHR_PASTEBOARD` selects its in-memory clipboard there.
+#[cfg(any(test, feature = "test-support", windows))]
 pub mod test_support;
+#[cfg(windows)]
+mod windows;
 mod worker;
 
 use std::time::Duration;
 
-pub use backend::{read_content, ClipboardBackend, ClipboardContent};
+pub use backend::{read_content, ClipboardBackend, ClipboardBusy, ClipboardContent};
 pub use engine::SyncEngine;
 #[cfg(target_os = "macos")]
 pub use macos::MacPasteboard;
+#[cfg(windows)]
+pub use windows::WinClipboard;
 pub use native::{pasteboard_from_env, ClipboardSync, NativeClipboard, PASTEBOARD_ENV};
 pub use worker::ClipboardWorker;
 

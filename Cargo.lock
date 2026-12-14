@@ -2665,6 +2665,7 @@ dependencies = [
  "png 0.17.16",
  "sshr-proto",
  "tracing",
+ "windows",
 ]
 
 [[package]]

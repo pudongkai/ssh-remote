@@ -80,7 +80,20 @@ fn spawn_native(pasteboard: Option<String>, outgoing: SendQueue) -> std::io::Res
     ClipboardWorker::spawn(move || Ok(crate::MacPasteboard::open(pasteboard.as_deref())), outgoing)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows has no named clipboards: a named one is an in-memory clipboard
+/// shared within this process, so tests never touch the system clipboard.
+#[cfg(windows)]
+fn spawn_native(pasteboard: Option<String>, outgoing: SendQueue) -> std::io::Result<ClipboardWorker> {
+    match pasteboard {
+        Some(name) => {
+            tracing::info!(%name, "using in-process clipboard instead of the system clipboard");
+            ClipboardWorker::spawn(move || Ok(crate::test_support::FakeClipboard::shared(&name)), outgoing)
+        }
+        None => ClipboardWorker::spawn(crate::WinClipboard::open, outgoing),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn spawn_native(_pasteboard: Option<String>, _outgoing: SendQueue) -> std::io::Result<ClipboardWorker> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no clipboard backend for this OS"))
 }
