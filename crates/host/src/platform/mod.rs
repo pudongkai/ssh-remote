@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use sshr_clipboard::ClipboardSync;
-use sshr_proto::{DisplayInfo, Message, MouseButtonKind, Permissions, ScrollUnit};
+use sshr_proto::{DisplayInfo, Message, MouseButtonKind, NoticeKind, Permissions, ScrollUnit, SendQueue};
 
 use crate::video::{openh264_factory, EncoderFactory, FrameSlot};
 
@@ -35,10 +35,28 @@ pub trait CaptureHandle: Send {
     fn stop(&mut self);
 }
 
+/// Tells the session's client about capture states it cannot see in the
+/// picture (`Message::HostNotice`). Cheap to clone.
+#[derive(Clone)]
+pub struct Notices(SendQueue);
+
+impl Notices {
+    pub fn new(queue: SendQueue) -> Self {
+        Notices(queue)
+    }
+
+    pub fn send(&self, kind: NoticeKind) {
+        if self.0.send(Message::HostNotice { kind }).is_err() {
+            tracing::debug!(?kind, "notice dropped: session closing");
+        }
+    }
+}
+
 /// Produces raw frames into the latest-frame slot. `slot.put` must not block
 /// for long; the source should stop delivering once `slot.is_closed()`.
+/// Sources without blocked states ignore `notices`.
 pub trait FrameSource: Send {
-    fn start(self: Box<Self>, config: &CaptureConfig, slot: Arc<FrameSlot>) -> Result<Box<dyn CaptureHandle>>;
+    fn start(self: Box<Self>, config: &CaptureConfig, slot: Arc<FrameSlot>, notices: Notices) -> Result<Box<dyn CaptureHandle>>;
 }
 
 /// Input forwarded from the client. Coordinates are 0..1 relative to the selected display.

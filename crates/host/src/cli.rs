@@ -160,13 +160,31 @@ fn check() -> Result<()> {
     let desktop = state.input_desktop.as_deref().unwrap_or("secure desktop (lock screen or UAC)");
     println!("input desktop:   {desktop}");
     println!("DPI awareness:   {}", dpi::describe());
-    for (i, m) in displays::monitors().iter().enumerate() {
-        let primary = if m.primary { ", primary" } else { "" };
-        println!("display {i}:       {} {}x{} px at ({}, {}), scale {}{primary}", m.device, m.width, m.height, m.left, m.top, m.scale);
+    match displays::enumerate() {
+        Ok(monitors) => print_monitors(&monitors),
+        Err(e) => println!("displays:        unavailable ({e})"),
     }
     print_service_status();
     println!("note: input does not reach windows of programs running as administrator, the lock screen or UAC prompts.");
     Ok(())
+}
+
+#[cfg(windows)]
+fn print_monitors(monitors: &[crate::windows::displays::Monitor]) {
+    for (i, m) in monitors.iter().enumerate() {
+        let primary = if m.is_primary() { ", primary" } else { "" };
+        println!(
+            "display {i}:       {} {}x{} px at ({}, {}), scale {}, rotation {}, adapter {}{primary}",
+            m.device,
+            m.width,
+            m.height,
+            m.left,
+            m.top,
+            m.scale,
+            m.rotation.degrees(),
+            m.adapter
+        );
+    }
 }
 
 #[cfg(windows)]

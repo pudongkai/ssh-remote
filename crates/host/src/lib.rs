@@ -17,5 +17,4 @@ pub mod platform;
 pub mod server;
 pub mod session;
 pub mod video;
-#[cfg(windows)]
 pub mod windows;

@@ -23,7 +23,7 @@ use sshr_proto::time::now_us;
 
 use super::frame_info::frame_info;
 use super::{permissions, pixel_buffer};
-use crate::platform::{CaptureConfig, CaptureHandle, FrameSource};
+use crate::platform::{CaptureConfig, CaptureHandle, FrameSource, Notices};
 use crate::video::{output_size, FrameSlot};
 
 /// How long to wait for ScreenCaptureKit's asynchronous setup calls.
@@ -40,7 +40,7 @@ unsafe impl<T> Send for Sendable<T> {}
 pub struct ScreenCaptureSource;
 
 impl FrameSource for ScreenCaptureSource {
-    fn start(self: Box<Self>, config: &CaptureConfig, slot: Arc<FrameSlot>) -> Result<Box<dyn CaptureHandle>> {
+    fn start(self: Box<Self>, config: &CaptureConfig, slot: Arc<FrameSlot>, _notices: Notices) -> Result<Box<dyn CaptureHandle>> {
         // Without permission ScreenCaptureKit would show a system prompt; fail early instead.
         if !permissions::screen_capture_granted() {
             tracing::error!("screen recording permission not granted; capture disabled");

@@ -7,7 +7,7 @@ use sshr_proto::{DisplayInfo, Hello, Message, Quality, SendQueue};
 
 use sshr_clipboard::ClipboardSync;
 
-use crate::platform::{CaptureConfig, CaptureHandle, InputEvent, InputInjector, Platform, SelectedDisplay};
+use crate::platform::{CaptureConfig, CaptureHandle, InputEvent, InputInjector, Notices, Platform, SelectedDisplay};
 use crate::video::{spawn_encoder, EncoderHandle, FrameSlot};
 
 pub const DEFAULT_FPS: u32 = 30;
@@ -113,7 +113,7 @@ impl Media {
         let quality = params.quality;
         let slot = Arc::new(FrameSlot::new());
         let encoder = spawn_encoder(slot.clone(), queue.clone(), config.fps, platform.encoder_factory(preset(quality).bits_per_pixel));
-        match platform.frame_source().and_then(|source| source.start(&config, slot)) {
+        match platform.frame_source().and_then(|source| source.start(&config, slot, Notices::new(queue.clone()))) {
             Ok(capture) => {
                 tracing::info!(display = config.display.index, ?quality, max_width = config.max_width, fps = config.fps, "video started");
                 self.capture = Some(capture);

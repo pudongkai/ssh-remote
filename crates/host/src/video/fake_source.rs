@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use sshr_proto::time::now_us;
 
 use super::{output_size, yuv420_len, FrameSlot, PixelFormat, RawFrame};
-use crate::platform::{CaptureConfig, CaptureHandle, FrameSource};
+use crate::platform::{CaptureConfig, CaptureHandle, FrameSource, Notices};
 
 const BLOCK: u32 = 96;
 const SPEED_PX: i64 = 7;
@@ -29,7 +29,7 @@ impl FakeSource {
 }
 
 impl FrameSource for FakeSource {
-    fn start(self: Box<Self>, config: &CaptureConfig, slot: Arc<FrameSlot>) -> Result<Box<dyn CaptureHandle>> {
+    fn start(self: Box<Self>, config: &CaptureConfig, slot: Arc<FrameSlot>, _notices: Notices) -> Result<Box<dyn CaptureHandle>> {
         let (width, height) = output_size(self.width, self.height, 1.0, config.max_width);
         let interval = Duration::from_secs(1) / config.fps.max(1);
         let stop = Arc::new(AtomicBool::new(false));
@@ -168,7 +168,7 @@ mod tests {
         let slot = Arc::new(FrameSlot::new());
         let display = SelectedDisplay { index: 0, info: DisplayInfo { id: 1, width_pt: 64, height_pt: 48, scale: 1.0 } };
         let config = CaptureConfig { display, max_width: 1920, fps: 100 };
-        let mut handle = Box::new(FakeSource::new(64, 48)).start(&config, slot.clone()).unwrap();
+        let mut handle = Box::new(FakeSource::new(64, 48)).start(&config, slot.clone(), Notices::new(sshr_proto::send_queue().0)).unwrap();
         match slot.take_timeout(Duration::from_secs(2)) {
             SlotWait::Frame(f) => assert_eq!((f.width, f.height, f.format), (64, 48, PixelFormat::I420)),
             other => panic!("no frame: {other:?}"),
