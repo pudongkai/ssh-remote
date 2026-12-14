@@ -24,7 +24,8 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::Security::{
-    EqualSid, GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    EqualSid, GetTokenInformation, RevertToSelf, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -32,11 +33,12 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    GetNamedPipeServerProcessId, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, SetEvent, WaitForMultipleObjects,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken, SetEvent,
+    WaitForMultipleObjects,
     WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -314,7 +316,7 @@ impl LocalListener {
         let mut pid = 0;
         // SAFETY: valid pipe handle and out-pointer.
         unsafe { GetNamedPipeClientProcessId(raw(&pipe), &mut pid) }.map_err(io_error)?;
-        check_peer_pid(pid, "client")?;
+        check_pipe_client(raw(&pipe), pid)?;
         LocalStream::new(pipe)
     }
 
@@ -454,14 +456,33 @@ impl TokenUserInfo {
         let mut token = HANDLE::default();
         // SAFETY: valid process handle and out-pointer.
         unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.map_err(io_error)?;
-        let token = owned(token);
+        TokenUserInfo::of_token(&owned(token))
+    }
+
+    /// The client of a connected server pipe, read from the identification
+    /// token the pipe hands out rather than from the client's process: an
+    /// elevated client (an administrator logged in over ssh) has a process a
+    /// non-elevated service may not open.
+    fn of_pipe_client(pipe: HANDLE) -> io::Result<TokenUserInfo> {
+        // SAFETY: valid, connected server pipe handle.
+        unsafe { ImpersonateNamedPipeClient(pipe) }.map_err(io_error)?;
+        let mut token = HANDLE::default();
+        // SAFETY: pseudo handle of this thread and a valid out-pointer.
+        let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) };
+        // SAFETY: plain call. A thread left acting as the client must not go on.
+        unsafe { RevertToSelf() }.expect("RevertToSelf");
+        opened.map_err(io_error)?;
+        TokenUserInfo::of_token(&owned(token))
+    }
+
+    fn of_token(token: &OwnedHandle) -> io::Result<TokenUserInfo> {
         let mut len = 0;
         // SAFETY: size query with no buffer; it fails with ERROR_INSUFFICIENT_BUFFER and sets `len`.
-        let _ = unsafe { GetTokenInformation(raw(&token), TokenUser, None, 0, &mut len) };
+        let _ = unsafe { GetTokenInformation(raw(token), TokenUser, None, 0, &mut len) };
         // u64 elements keep the buffer aligned for TOKEN_USER.
         let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
         // SAFETY: `buf` holds at least `len` bytes.
-        unsafe { GetTokenInformation(raw(&token), TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len) }
+        unsafe { GetTokenInformation(raw(token), TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len) }
             .map_err(io_error)?;
         Ok(TokenUserInfo(buf))
     }
@@ -488,13 +509,23 @@ impl TokenUserInfo {
     }
 }
 
+/// Fails unless the client on `pipe` (process `pid`, for the message) runs as the current user.
+fn check_pipe_client(pipe: HANDLE, pid: u32) -> io::Result<()> {
+    let peer = TokenUserInfo::of_pipe_client(pipe)
+        .map_err(|e| wrong_user_error(format!("cannot identify client pid {pid}: {e}")))?;
+    check_same_user(&peer, &format!("client pid {pid}"))
+}
+
 /// Fails unless process `pid` runs as the current user.
 fn check_peer_pid(pid: u32, role: &str) -> io::Result<()> {
     let peer = TokenUserInfo::of_pid(pid).map_err(|e| wrong_user_error(format!("cannot identify {role} pid {pid}: {e}")))?;
-    let me = TokenUserInfo::current()?;
-    if !me.same_user(&peer) {
+    check_same_user(&peer, &format!("{role} pid {pid}"))
+}
+
+fn check_same_user(peer: &TokenUserInfo, who: &str) -> io::Result<()> {
+    if !TokenUserInfo::current()?.same_user(peer) {
         let sid = peer.sid_string().unwrap_or_else(|_| "?".into());
-        return Err(wrong_user_error(format!("{role} pid {pid} runs as {sid}, not as this user")));
+        return Err(wrong_user_error(format!("{who} runs as {sid}, not as this user")));
     }
     Ok(())
 }
