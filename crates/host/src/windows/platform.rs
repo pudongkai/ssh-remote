@@ -1,16 +1,17 @@
 //! `WinPlatform`: session checks take the place of macOS permissions, DXGI
 //! Desktop Duplication captures the screen and a dedicated thread keeps the
-//! display awake. Until SendInput and the Win32 clipboard exist, input is only
-//! logged and the clipboard uses the default backend.
+//! display awake, `SendInput` injects input. Until the Win32 clipboard exists
+//! the clipboard uses the default backend.
 
 use anyhow::{Context, Result};
 use sshr_clipboard::{ClipboardSync, NativeClipboard};
 use sshr_proto::{DisplayInfo, Permissions};
 
 use super::capture::DuplicationSource;
+use super::input::WinInjector;
 use super::session::SessionState;
 use super::{displays, power};
-use crate::platform::{FrameSource, InputInjector, NoopInjector, Platform, SelectedDisplay};
+use crate::platform::{FrameSource, InputInjector, Platform, SelectedDisplay};
 
 #[derive(Default)]
 pub struct WinPlatform;
@@ -50,7 +51,7 @@ impl Platform for WinPlatform {
     }
 
     fn input_injector(&self, display: &SelectedDisplay) -> Result<Box<dyn InputInjector>> {
-        Ok(Box::new(NoopInjector { display: display.clone() }))
+        Ok(Box::new(WinInjector::new(display)))
     }
 
     fn clipboard(&self) -> Box<dyn ClipboardSync> {

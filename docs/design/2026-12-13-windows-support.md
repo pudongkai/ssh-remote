@@ -612,12 +612,13 @@ Windows 没有全局菜单栏，muda 在 Windows 上是把菜单栏挂到某个�
   - 完成标准：`convert.rs`、显示器排序单测在 Mac 上通过；macOS 采集行为不变。【真机】`sshr host serve --stdio` 10 秒内输出的帧拼成 `.h264` 后 `ffprobe` 识别正确、抽帧与桌面一致；Mac → Windows 窗口模式 1080p 屏幕 30 fps；改分辨率、旋转屏幕、打开 UAC 弹窗再关闭后画面自动恢复；第二块显示器（`--display 1`）可用；记录 1080p/1440p/4K 下的 CPU 占用和实际帧率。
   - 验证：`cargo clippy --workspace --all-targets -- -D warnings` 通过；`TMPDIR=/tmp cargo test --workspace` 全过（host lib 新增 convert 11、displays 排序 4、change 1，mac 采集原有测试不变）；`scripts/check-windows.sh`（整个 workspace）通过；`cargo xwin test --workspace --no-run`、`cargo xwin build --release -p sshr-client` 通过。改动：`host/src/windows/{capture,convert,platform}.rs`（新；`DuplicationSource`、`bgra_to_i420`、`WinPlatform` 移入 platform.rs）、`windows/displays.rs`（改用 DXGI，`monitor_at` 给阶段 8 用）、`video/change.rs`（`is_minor_change` 从 `macos/frame_info.rs` 移出共用）、`platform/mod.rs`/`media.rs`/`fake_source.rs`/`macos/capture.rs`（`FrameSource::start` 增加 `Notices` 参数，用于发 `CaptureBlocked`/`CaptureResumed`）、`cli.rs`、`Cargo.toml`。与方案的出入：staging 纹理只用一个（复制后立即读取）；小变化面积 = 脏区 + 移动区域目标面积；旋转方向按微软示例推断，需真机确认。待真机：ffprobe 抽帧、1080p 30 fps、旋转/改分辨率/UAC/锁屏恢复、`--display 1`、HDR 与 Win10 回退、双显卡、1080p/1440p/4K 的 CPU 与帧率记录。
 
-- [~] 阶段8：被控端键鼠注入
+- [x] 阶段8：被控端键鼠注入
   - 目标：SendInput 注入鼠标、滚轮、键盘，`release_all`。
   - 改动文件：`crates/host/src/windows/input.rs`（新）、`host/src/input_common.rs`（从 `macos/input_state.rs` 移出共用部分）、`host/src/macos/{input,input_state}.rs`。
   - 完成标准：`to_absolute`、滚轮折算、按键记录单测通过；macOS 原有 `input_state` 测试迁移后全过。【真机】Mac → Windows：移动、单击、双击、右键、拖拽窗口、纵横滚动方向正确；中英文输入（被控端输入法）；Cmd+C/V 复制粘贴、Cmd+A、Option+Tab 之外的 Alt 组合；多显示器（含左侧负坐标、不同缩放）点击位置准确；控制端窗口失焦后被控端无卡键；Windows → Windows 同样检查一遍。
+  - 验证：`cargo clippy --workspace --all-targets -- -D warnings` 通过；`TMPDIR=/tmp cargo test --workspace` 全过（host lib 含 `input_common` 6、`macos::input_state` 3、`windows::input` 6）；`scripts/check-windows.sh`（整个 workspace）通过；`cargo xwin test --workspace --no-run` 通过。改动：`host/src/input_common.rs`（新，从 `macos/input_state.rs` 移出 `DisplayRect`、`normalized_to_global`、`ScrollAccumulator`、`InputState`）、`macos/{input,input_state}.rs`（只改调用方式）、`windows/input.rs`（`to_absolute`、`WheelConverter`、扫描码，所有平台编译）、`windows/input/sendinput.rs`（`WinInjector`）、`windows/{mod,platform,power}.rs`。与方案的出入：`to_absolute` 用 `ceil(offset*65536/w)`（上限 65535），保证 Windows 截断后落回原像素；`release_all` 按 mac 实际顺序（鼠标按键 → 普通键 → 修饰键）一次 `SendInput` 发出；横向滚轮取反；显示器变化时最多 2 秒内重新取坐标。方案外：mac 的 `MacInjector` 在会话期间改分辨率/排列后不更新坐标范围（未改）。
 
-- [ ] 阶段9：Win32 剪贴板
+- [~] 阶段9：Win32 剪贴板
   - 目标：`WinClipboard` 后端，Windows 两端的文本和图片同步。
   - 改动文件：`crates/clipboard/src/windows.rs`（新）、`clipboard/src/{lib,native,test_support}.rs`、`clipboard/Cargo.toml`。
   - 完成标准：CRLF 转换、DIB↔PNG 单测在 Mac 上通过；macOS 剪贴板测试不变。【真机】Mac ↔ Windows、Windows ↔ Windows：中文文本双向 1 秒内同步；Windows 截图工具截图、浏览器复制图片能在 Mac 粘贴；Mac 截图能粘贴到 Windows 的画图和微信；5 MB 图片传输期间画面不停顿；`#[ignore]` 的剪贴板读写测试在 Windows 上手动执行通过。

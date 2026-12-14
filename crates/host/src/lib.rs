@@ -6,6 +6,7 @@
 
 pub mod bridge;
 pub mod cli;
+pub mod input_common;
 pub mod install;
 #[cfg(target_os = "macos")]
 pub mod launcher;

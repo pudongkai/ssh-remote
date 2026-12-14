@@ -1,6 +1,6 @@
-//! Native Windows platform (`WinPlatform`). The colour conversion and the
-//! display order are plain Rust and build on every OS, so their tests run
-//! everywhere; everything else is Windows only.
+//! Native Windows platform (`WinPlatform`). The colour conversion, the
+//! display order and the input arithmetic are plain Rust and build on every
+//! OS, so their tests run everywhere; everything else is Windows only.
 
 #[cfg(windows)]
 mod capture;
@@ -8,6 +8,7 @@ pub mod convert;
 pub mod displays;
 #[cfg(windows)]
 pub mod dpi;
+pub mod input;
 #[cfg(windows)]
 mod platform;
 #[cfg(windows)]

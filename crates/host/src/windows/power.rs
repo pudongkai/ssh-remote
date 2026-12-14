@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use sshr_proto::crossbeam_channel::{self, Sender};
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT};
+use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE;
 
 use super::displays;
+use super::input::{mouse_input, send};
 
 /// How long to wait for monitors to show up after waking them.
 const WAKE_WAIT: Duration = Duration::from_secs(3);
@@ -56,13 +57,7 @@ pub fn keep_display_awake() -> DisplayAwake {
 /// A display that already turned off stays off for `ES_DISPLAY_REQUIRED`
 /// alone; a zero-distance mouse move counts as user input and turns it on.
 fn wake_display() {
-    let input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } },
-    };
-    // SAFETY: one fully initialized INPUT with its own size.
-    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
-    if sent != 1 {
+    if send(&[mouse_input(MOUSEEVENTF_MOVE, 0, 0, 0)]) != 1 {
         tracing::debug!("wake input not sent (secure desktop or another session)");
     }
 }

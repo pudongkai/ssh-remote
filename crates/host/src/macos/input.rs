@@ -1,6 +1,6 @@
 //! Input injection with CGEvent, posted at the HID level so it behaves like
-//! local hardware. Bookkeeping lives in `input_state`; this file only builds
-//! and posts events.
+//! local hardware. Bookkeeping lives in `input_common` and `input_state`;
+//! this file only builds and posts events.
 
 use std::time::Instant;
 
@@ -11,10 +11,9 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use sshr_proto::{MouseButtonKind, ScrollUnit};
 
-use super::input_state::{
-    button_event_type, cg_button, normalized_to_global, ClickTracker, DisplayRect, InputState, ScrollAccumulator,
-};
+use super::input_state::{button_event_type, cg_button, flags, move_event, ClickTracker};
 use super::permissions;
+use crate::input_common::{normalized_to_global, DisplayRect, InputState, ScrollAccumulator};
 use crate::platform::{InputEvent, InputInjector, SelectedDisplay};
 
 pub struct MacInjector {
@@ -69,14 +68,14 @@ impl MacInjector {
         if let Some(n) = click_state {
             event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, n);
         }
-        event.set_flags(self.state.flags());
+        event.set_flags(flags(&self.state));
         event.post(CGEventTapLocation::HID);
         Ok(())
     }
 
     fn mouse_move(&mut self, x: f32, y: f32) -> Result<()> {
         self.pos = normalized_to_global(self.rect, x, y);
-        let (kind, button) = self.state.move_event();
+        let (kind, button) = move_event(&self.state);
         self.post_mouse(kind, button, None)
     }
 
@@ -101,7 +100,7 @@ impl MacInjector {
         let event = CGEvent::new_scroll_event(source()?, cg_unit, 2, y, x, 0)
             .map_err(|()| anyhow!("CGEventCreateScrollWheelEvent2 failed"))?;
         event.set_location(CGPoint::new(self.pos.0, self.pos.1));
-        event.set_flags(self.state.flags());
+        event.set_flags(flags(&self.state));
         event.post(CGEventTapLocation::HID);
         Ok(())
     }
@@ -113,7 +112,7 @@ impl MacInjector {
         let event = CGEvent::new_keyboard_event(source()?, keycode, down)
             .map_err(|()| anyhow!("CGEventCreateKeyboardEvent failed"))?;
         // Flags reflect the state after this transition, as hardware events do.
-        event.set_flags(self.state.flags());
+        event.set_flags(flags(&self.state));
         event.post(CGEventTapLocation::HID);
         Ok(())
     }
