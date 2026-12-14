@@ -95,7 +95,7 @@ pub fn service_outdated() -> bool {
 }
 
 /// Stops the service and removes the plist and socket. The app and logs stay.
-pub fn uninstall() -> Result<()> {
+pub fn uninstall(_service_prefix: &[&str]) -> Result<()> {
     let layout = Layout::current()?;
     tracing::info!(plist = %layout.plist.display(), "uninstalling service");
     Agent::gui()?.stop()?;

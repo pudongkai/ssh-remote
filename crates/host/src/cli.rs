@@ -98,7 +98,7 @@ fn run(command: Command, service_prefix: &[&str]) -> Result<()> {
         #[cfg(any(target_os = "macos", windows))]
         Command::Uninstall => {
             logging::init_stderr("info");
-            crate::install::uninstall()
+            crate::install::uninstall(service_prefix)
         }
     }
 }

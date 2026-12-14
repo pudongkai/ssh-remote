@@ -40,7 +40,7 @@ fn starts_at_the_users_logon_with_normal_rights() {
     assert_eq!(element(&xml, "LogonTrigger", "Enabled"), "true");
     assert_eq!(element(&xml, "Principal", "UserId"), SID);
     assert_eq!(element(&xml, "Principal", "LogonType"), "InteractiveToken");
-    assert_eq!(element(&xml, "Principal", "RunLevel"), "LeastPrivilege");
+    assert_eq!(element(&xml, "Principal", "RunLevel"), "HighestAvailable");
 }
 
 #[test]

@@ -16,7 +16,7 @@ use sshr_proto::{paths, process};
 use windows::core::PWSTR;
 use windows::Win32::System::WindowsProgramming::GetUserNameW;
 
-use super::{is_transient_location, render_task_xml, service_exe, task_name};
+use super::{elevate, is_transient_location, render_task_xml, service_exe, task_name};
 use crate::install::{output_text, remove_file_if_present};
 use crate::server;
 
@@ -62,6 +62,9 @@ impl Layout {
 /// runs `<exe> <service_prefix...> serve`; `SSHRemote.exe` takes the same
 /// arguments as `sshr.exe`, so the prefix carries over when it is chosen.
 pub fn install(service_prefix: &[&str]) -> Result<()> {
+    if elevate::can_elevate()? {
+        return run_elevated(service_prefix, "install");
+    }
     let layout = Layout::current()?;
     tracing::info!(exe = %layout.exe.display(), task = %layout.task_name, "installing service");
     check_install_location(&layout.exe)?;
@@ -78,7 +81,10 @@ pub fn install(service_prefix: &[&str]) -> Result<()> {
 }
 
 /// Stops the service and deletes its task, task file and build stamp. Logs stay.
-pub fn uninstall() -> Result<()> {
+pub fn uninstall(service_prefix: &[&str]) -> Result<()> {
+    if elevate::can_elevate()? {
+        return run_elevated(service_prefix, "uninstall");
+    }
     let layout = Layout::current()?;
     tracing::info!(task = %layout.task_name, "uninstalling service");
     let task = Task { name: &layout.task_name };
@@ -88,6 +94,18 @@ pub fn uninstall() -> Result<()> {
     remove_file_if_present(&layout.task_xml)?;
     remove_file_if_present(&layout.build_stamp)?;
     tracing::info!(logs = %layout.log_dir.display(), "service uninstalled, logs kept");
+    Ok(())
+}
+
+/// Runs `<exe> <service_prefix...> <command>` as administrator: only an
+/// elevated process may register or delete a task that runs elevated.
+fn run_elevated(service_prefix: &[&str], command: &str) -> Result<()> {
+    tracing::info!(command, "asking for administrator rights");
+    let args: Vec<&str> = service_prefix.iter().copied().chain([command]).collect();
+    let code = elevate::run_elevated(&args)?;
+    if code != 0 {
+        bail!("以管理员身份运行“{command}”失败（退出码 {code}）；{}", log_hint(&Layout::current()?));
+    }
     Ok(())
 }
 

@@ -3,9 +3,13 @@
 //!
 //! A Windows service would run in session 0 without access to the desktop,
 //! and the task can be started, stopped and restarted on failure without
-//! administrator rights. The XML is rendered here on every platform; the
-//! task control in `service` only builds on Windows.
+//! administrator rights. For an administrator the task runs elevated, so
+//! that input reaches programs running as administrator too; registering or
+//! deleting such a task takes one UAC prompt (`elevate`). The XML is rendered
+//! here on every platform; the task control in `service` only builds on Windows.
 
+#[cfg(windows)]
+mod elevate;
 #[cfg(windows)]
 mod service;
 
@@ -25,7 +29,9 @@ pub fn task_name(user: &str) -> String {
 }
 
 /// Task definition that starts `exe args...` at `user_sid`'s logon with that
-/// user's normal rights, never stops it for running long, and restarts it
+/// user's highest rights (elevated for an administrator, normal otherwise:
+/// Windows drops input sent to an elevated window from a non-elevated
+/// process), never stops it for running long, and restarts it
 /// after a failure.
 pub fn render_task_xml(exe: &Path, args: &[&str], user_sid: &str) -> String {
     let command = xml_escape(&exe.to_string_lossy());
@@ -57,7 +63,7 @@ pub fn render_task_xml(exe: &Path, args: &[&str], user_sid: &str) -> String {
     <Principal id="Author">
       <UserId>{sid}</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
+      <RunLevel>HighestAvailable</RunLevel>
     </Principal>
   </Principals>
   <Settings>

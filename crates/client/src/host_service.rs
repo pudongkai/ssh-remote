@@ -6,6 +6,8 @@ use std::thread;
 
 use sshr_host::install;
 
+use crate::cli::HOST_COMMAND;
+
 /// One line of the panel: a condition for being controlled and its state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCheck {
@@ -99,7 +101,7 @@ fn restart_if_outdated() -> Option<Result<String, String>> {
 }
 
 fn disable() -> Result<String, String> {
-    install::uninstall().map_err(|e| format!("停止被控服务失败：{e:#}"))?;
+    install::uninstall(&[HOST_COMMAND]).map_err(|e| format!("停止被控服务失败：{e:#}"))?;
     Ok("被控服务已停止，其他电脑不能再连接本机。".into())
 }
 
