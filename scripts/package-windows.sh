@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-builds the Windows x64 release on this Mac and packages it:
+# Cross-builds the Windows x64 release on macOS or Linux and packages it:
 #   dist/sshr-<version>-windows-x64-setup.exe   per-user NSIS installer into
 #                                               %LOCALAPPDATA%\Programs\SSHRemote
 #   dist/sshr-<version>-windows-x64.zip         the same files in SSHRemote\
@@ -11,7 +11,9 @@
 # $SSHR_WINDOWS_SIGN_COMMAND, run as `<command> <file>` and expected to sign the
 # file in place (e.g. a jsign wrapper for Azure Trusted Signing).
 #
-# Needs cargo-xwin, Homebrew's llvm (llvm-rc, llvm-readobj) and makensis.
+# Needs cargo-xwin, LLVM (clang-cl, llvm-rc, llvm-readobj; on Ubuntu the
+# clang, clang-tools, llvm and lld packages),
+# makensis and python3. .github/workflows/windows-client.yml runs it on Ubuntu.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -45,9 +47,9 @@ NOTES="使用说明.txt"
 
 check_tools() {
     command -v cargo-xwin >/dev/null || { log "cargo-xwin not found; run: cargo install cargo-xwin"; exit 1; }
-    command -v makensis >/dev/null || { log "makensis not found; run: brew install makensis"; exit 1; }
+    command -v makensis >/dev/null || { log "makensis not found; run: brew install makensis (macOS) or apt install nsis (Ubuntu)"; exit 1; }
     use_llvm_tools
-    command -v llvm-rc >/dev/null || { log "llvm-rc not found; run: brew install llvm"; exit 1; }
+    command -v llvm-rc >/dev/null || { log "llvm-rc not found; run: brew install llvm (macOS) or apt install llvm (Ubuntu)"; exit 1; }
     if [[ $SIGN -eq 1 && -z "${SSHR_WINDOWS_SIGN_COMMAND:-}" ]]; then
         log "--sign needs SSHR_WINDOWS_SIGN_COMMAND: a command run as '<command> <file>' that signs the file in place"
         log "(e.g. a jsign wrapper for Azure Trusted Signing or an OV certificate); unsigned builds leave out --sign"
@@ -147,9 +149,13 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
 EOF_PY
 }
 
+# Linux makensis crashes on the non-ASCII names in the script unless the
+# locale is UTF-8, which minimal environments (containers) do not set.
 make_installer() {
     log "creating $SETUP"
-    makensis -V2 -WX -DVERSION="$VERSION" -DVERSION_NUM="$(version_quad "$VERSION")" -DSTAGE="$STAGE" \
+    local locale=()
+    [[ "$(uname -s)" == Linux ]] && locale=(env LC_ALL=C.UTF-8)
+    ${locale[@]+"${locale[@]}"} makensis -V2 -WX -DVERSION="$VERSION" -DVERSION_NUM="$(version_quad "$VERSION")" -DSTAGE="$STAGE" \
         -DICON="$ROOT/packaging/icons/Client.ico" -DOUTFILE="$SETUP" "$ROOT/packaging/windows/installer.nsi"
 }
 
@@ -160,10 +166,15 @@ version_quad() {
     echo "${parts[0]}.${parts[1]}.${parts[2]}.${parts[3]}"
 }
 
+# `<hash>  <name>`, the format both shasum and sha256sum write and check.
+sha256() {
+    if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi
+}
+
 write_checksums() {
     local file
     for file in "$@"; do
-        (cd "$DIST" && shasum -a 256 "$(basename "$file")" >"$(basename "$file").sha256")
+        (cd "$DIST" && sha256 "$(basename "$file")" >"$(basename "$file").sha256")
     done
 }
 

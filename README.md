@@ -217,7 +217,7 @@ scripts/package.sh             # 生成 dist/sshr-<版本>-macos-<架构>.dmg �
 - Info.plist 模板：`packaging/Info.plist.in`（`com.sshr.remote`）。
 - dmg 只包含构建机的 CPU 架构（`uname -m`）。
 
-**Windows 包**（在 Mac 上交叉编译出包，需要 `cargo install cargo-xwin`、`brew install llvm makensis`）：
+**Windows 包**（在 Mac 或 Ubuntu 上交叉编译出包，需要 `cargo install cargo-xwin`；Mac 上 `brew install llvm makensis`，Ubuntu 上 `apt install clang clang-tools llvm lld nsis`）：
 
 ```sh
 scripts/check-windows.sh       # Windows 目标的 cargo check + clippy
@@ -225,6 +225,7 @@ scripts/package-windows.sh     # 生成 dist/sshr-<版本>-windows-x64-setup.exe
 ```
 
 - 图标 `packaging/icons/Client.ico` 由 `Client.png` 生成（`scripts/make-icons.sh --ico-only`）；`packaging/windows/` 里是资源脚本 `sshr.rc`（图标、版本信息）、清单 `sshr.manifest`（高 DPI、Common Controls v6、UTF-8）和 NSIS 脚本 `installer.nsi`。资源由 `crates/client/build.rs` 用 `llvm-rc` 编进两个 exe；没有 `llvm-rc` 时只给警告、不带资源，`package-windows.sh` 会检查并拒绝出包。
+- GitHub Actions 里也能出包：在仓库的 Actions 页面选 “Windows client” → “Run workflow”（只能手动触发）。包作为这次运行的产物（Artifacts）上传；勾选 “release” 时还会附到草稿发布 `v<版本>` 上。
 - 只出 x86_64 包。`--sign` 用环境变量 `SSHR_WINDOWS_SIGN_COMMAND` 指定的命令（按 `<命令> <文件>` 调用，原地签名，例如包装 `jsign` 使用 Azure Trusted Signing）给两个 exe 和安装包签名；默认不签名。
 
 **签名**：屏幕录制、辅助功能的授权绑定在代码签名上。为了重新构建后不用重新授权，app 用固定证书签名，按以下顺序选择：

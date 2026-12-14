@@ -1,0 +1,91 @@
+# Windows x64 client packages, built with scripts/package-windows.sh:
+# cross-compiled on Ubuntu with cargo-xwin, packaged with NSIS.
+#   sshr-<version>-windows-x64-setup.exe, sshr-<version>-windows-x64.zip (+ .sha256)
+# Run by hand only (Actions → Windows client → Run workflow). The packages are
+# uploaded as a workflow artifact; with "release" checked they are also
+# attached to a draft GitHub release v<version>.
+name: Windows client
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Attach the packages to a draft release v<version>
+        type: boolean
+        default: false
+
+concurrency:
+  group: windows-client-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: always
+      XWIN_ACCEPT_LICENSE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang clang-tools llvm lld nsis
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+
+      # The MSVC CRT and Windows SDK that cargo-xwin downloads (about 1 GB).
+      - name: Cache Windows SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cargo-xwin
+          key: cargo-xwin-${{ runner.os }}-x86_64-v1
+
+      - name: Read version
+        id: version
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "Packaging sshr $version" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Build and package
+        run: scripts/package-windows.sh
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: sshr-${{ steps.version.outputs.version }}-windows-x64
+          path: |
+            dist/sshr-*-windows-x64-setup.exe
+            dist/sshr-*-windows-x64-setup.exe.sha256
+            dist/sshr-*-windows-x64.zip
+            dist/sshr-*-windows-x64.zip.sha256
+          if-no-files-found: error
+
+      - name: Attach to draft release
+        if: inputs.release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: v${{ steps.version.outputs.version }}
+          draft: true
+          files: |
+            dist/sshr-*-windows-x64-setup.exe
+            dist/sshr-*-windows-x64-setup.exe.sha256
+            dist/sshr-*-windows-x64.zip
+            dist/sshr-*-windows-x64.zip.sha256
