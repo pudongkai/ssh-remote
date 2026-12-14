@@ -57,9 +57,26 @@ check_tools() {
     fi
 }
 
+# The C runtime is linked statically so the exes run on machines without the
+# Visual C++ Redistributable (VCRUNTIME140.dll).
 build() {
-    log "cargo xwin build --release --target $TARGET -p sshr-client"
-    (cd "$ROOT" && XWIN_ACCEPT_LICENSE=1 cargo xwin build --release --target "$TARGET" -p sshr-client)
+    log "cargo xwin build --release --target $TARGET -p sshr-client (static CRT)"
+    (cd "$ROOT" && XWIN_ACCEPT_LICENSE=1 RUSTFLAGS="-C target-feature=+crt-static" \
+        cargo xwin build --release --target "$TARGET" -p sshr-client)
+}
+
+# A release must not depend on the VC++ runtime DLLs.
+check_no_vcruntime() {
+    local exe deps
+    for exe in "$@"; do
+        deps="$(llvm-readobj --coff-imports "$exe" | grep -i 'Name: ' || true)"
+        if grep -qiE 'vcruntime|msvcp|api-ms-win-crt|ucrtbase' <<<"$deps"; then
+            log "$exe still imports the VC++ runtime:"
+            grep -iE 'vcruntime|msvcp|api-ms-win-crt|ucrtbase' <<<"$deps" >&2
+            exit 1
+        fi
+        log "no VC++ runtime imports: $(basename "$exe")"
+    done
 }
 
 # build.rs skips the resources with only a warning when llvm-rc is missing;
@@ -86,6 +103,7 @@ assemble() {
     cp "$BUILD/sshr.exe" "$STAGE/sshr.exe"
     write_notes >"$STAGE/$NOTES"
     check_resources "$STAGE/SSHRemote.exe" "$STAGE/sshr.exe"
+    check_no_vcruntime "$STAGE/SSHRemote.exe" "$STAGE/sshr.exe"
 }
 
 sign() {
