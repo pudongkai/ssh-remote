@@ -1,6 +1,6 @@
 # 支持 Windows 技术方案
 
-开发状态: RUNNING
+开发状态: BLOCKED（阶段 3–10 已完成；阶段 11 需要 Windows 真机，阶段 12、13 为可选，本轮按用户要求不做）
 方案评审: 待评审
 需求来源: 对话需求（控制端、被控端都支持 Windows，Mac↔Windows、Windows↔Windows 任意组合；先做控制端，再做被控端）
 作者: Claude　　日期: 2026-12-13
@@ -658,3 +658,16 @@ Windows 没有全局菜单栏，muda 在 Windows 上是把菜单栏挂到某个�
 7. **被控服务是否以最高权限运行？** 推荐：默认普通权限。最高权限可以操作管理员权限的窗口，但启用时需要管理员确认，而且 UAC 弹窗和锁屏仍然无法操作；可以在“本机被控”里做成一个可选项，后续再加。
 8. **协议升到 v3，发布后 Mac 用户必须两端一起升级，是否接受？** 推荐：接受。用户量小，0.1→0.2 时也是这样处理的；不升级版本号就无法在握手中告诉控制端被控端是什么系统。
 9. **首版是否发布 aarch64（Windows on ARM）？** 推荐：首版只发 x86_64，aarch64 只做编译检查（阶段 12），有 ARM 设备可以测试后再发。
+
+## 修复记录
+
+| 缺陷 | 原因 | 改动 | 提交 |
+| --- | --- | --- | --- |
+| 命令行模式 `sshr.exe user@host` 不能输密码、确认指纹 | `configure_background` 无条件加 `CREATE_NO_WINDOW` | 只有当前进程没有控制台时才加（`proto/src/process.rs`） | 9aeb64b |
+| 热插拔或改显示器排列后点击落到另一块屏 | 注入按序号找显示器，采集按设备名 | `WinInjector` 记住设备名，`displays::monitor_named` | 9aeb64b |
+| Mac↔Windows 之间 Caps Lock 切换不对 | 两端 winit 上报 Caps Lock 的方式不同 | `input_common::caps_lock_keys` 按 `client_os` 转换，`media.rs` 接入 | 9aeb64b |
+| 服务进程退出后计划任务不重新拉起 | `RestartOnFailure` 只管启动失败 | `render_task_xml` 加每 5 分钟重复的 `TimeTrigger`（配合 `IgnoreNew`） | 9aeb64b |
+| 升级时 `sshr.exe` 被占用会写入失败 | 安装包只检查 `SSHRemote.exe` | `installer.nsi` 两个 exe 都检查；打包时 makensis 加 `-WX` | 9aeb64b |
+| Mac 上 `sshr` 首次连接失败时窗口立刻关闭 | 判断要重连时没看退出码 | 只有判断为 Windows 时才不停留（`client/src/app.rs`） | 9aeb64b |
+| 非控制台会话里一直提示“锁屏或 UAC” | 所有 `E_ACCESSDENIED` 都发 `CaptureBlocked` | 不在活动控制台会话时只记 warn（`windows/capture.rs`） | 9aeb64b |
+| UTF-16 转换、exe 文件名多处重复实现 | 各阶段分别实现 | 合并到 `sshr_proto::win_str`、`paths::WINDOWS_{GUI,CONSOLE}_EXE` | 9aeb64b |
