@@ -6,6 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use sshr_proto::win_str::{from_wide, to_wide};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
@@ -218,13 +219,12 @@ impl ClipboardBackend for WinClipboard {
         };
         Ok(raw.map(|bytes| {
             let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
-            let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-            crlf_to_lf(&String::from_utf16_lossy(&units[..end]))
+            crlf_to_lf(&from_wide(&units))
         }))
     }
 
     fn write_text(&mut self, text: &str) -> Result<()> {
-        let bytes: Vec<u8> = lf_to_crlf(text).encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let bytes: Vec<u8> = to_wide(lf_to_crlf(text)).into_iter().flat_map(u16::to_le_bytes).collect();
         let _open = self.lock()?;
         empty_clipboard()?;
         write_global(u32::from(CF_UNICODETEXT.0), &bytes)

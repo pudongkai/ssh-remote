@@ -40,6 +40,8 @@ mod queue;
 pub mod test_support;
 pub mod time;
 mod transport;
+#[cfg(windows)]
+pub mod win_str;
 
 use std::time::Duration;
 

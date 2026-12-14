@@ -9,15 +9,13 @@ use windows::Win32::Security::Credentials::{
     CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
 };
 
+use sshr_proto::win_str::to_wide;
+
 use super::SERVICE;
 
-/// NUL-terminated UTF-16 for the API calls.
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
-
+/// NUL-terminated credential target name for `target`.
 fn target_name(target: &str) -> Vec<u16> {
-    wide(&format!("{SERVICE}/{target}"))
+    to_wide(format!("{SERVICE}/{target}"))
 }
 
 /// The saved password for `target`, if any.
@@ -47,7 +45,7 @@ pub fn load(target: &str) -> Option<String> {
 
 pub fn save(target: &str, password: &str) {
     let mut name = target_name(target);
-    let mut user = wide(target);
+    let mut user = to_wide(target);
     let mut blob = password.as_bytes().to_vec();
     let cred = CREDENTIALW {
         Type: CRED_TYPE_GENERIC,

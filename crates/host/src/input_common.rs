@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use sshr_proto::MouseButtonKind;
+use sshr_proto::{MouseButtonKind, Os};
 
 /// A display rectangle in the injector's global coordinates (points on
 /// macOS, physical desktop pixels on Windows).
@@ -32,6 +32,30 @@ pub fn normalized_to_global(rect: DisplayRect, x: f32, y: f32) -> (f64, f64) {
 /// and are released last.
 pub fn is_modifier(keycode: u16) -> bool {
     (0x36..=0x3F).contains(&keycode)
+}
+
+/// Mac keycode of Caps Lock.
+pub const CAPS_LOCK: u16 = 0x39;
+
+/// Caps Lock transitions to inject for one client Caps Lock event, and the
+/// host's Caps state afterwards (only tracked for a Windows client on a Mac
+/// host). Controllers report the key differently: a Mac sends down when Caps
+/// turns on and up when it turns off; Windows sends down+up for every press.
+/// Injectors expect their own platform's convention, so mixed pairs are
+/// converted; the same OS on both ends passes through unchanged.
+pub fn caps_lock_keys(client: Os, host: Os, down: bool, on: bool) -> (&'static [bool], bool) {
+    const PRESS: &[bool] = &[true, false];
+    match (client, host) {
+        // Every Mac transition is one toggle: a full Windows key press.
+        (Os::MacOs, Os::Windows) => (PRESS, on),
+        // A Windows press toggles; tell the Mac injector the new state.
+        (Os::Windows, Os::MacOs) if down => {
+            let on = !on;
+            (if on { &[true] } else { &[false] }, on)
+        }
+        (Os::Windows, Os::MacOs) => (&[], on),
+        _ => (if down { &[true] } else { &[false] }, on),
+    }
 }
 
 fn button_index(button: MouseButtonKind) -> usize {
@@ -170,6 +194,30 @@ mod tests {
         assert_eq!(keys, vec![0x08, 0x3B]);
         assert_eq!(s.keys().count(), 0);
         assert_eq!(s.take_all(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn caps_lock_same_os_passes_through() {
+        for os in [Os::MacOs, Os::Windows] {
+            assert_eq!(caps_lock_keys(os, os, true, false), (&[true][..], false));
+            assert_eq!(caps_lock_keys(os, os, false, false), (&[false][..], false));
+        }
+    }
+
+    #[test]
+    fn caps_lock_from_mac_to_windows_presses_once_per_transition() {
+        assert_eq!(caps_lock_keys(Os::MacOs, Os::Windows, true, false), (&[true, false][..], false));
+        assert_eq!(caps_lock_keys(Os::MacOs, Os::Windows, false, false), (&[true, false][..], false));
+    }
+
+    #[test]
+    fn caps_lock_from_windows_to_mac_toggles_on_press() {
+        let (keys, on) = caps_lock_keys(Os::Windows, Os::MacOs, true, false);
+        assert_eq!((keys, on), (&[true][..], true));
+        assert_eq!(caps_lock_keys(Os::Windows, Os::MacOs, false, on), (&[][..], true));
+        let (keys, on) = caps_lock_keys(Os::Windows, Os::MacOs, true, on);
+        assert_eq!((keys, on), (&[false][..], false));
+        assert_eq!(caps_lock_keys(Os::Windows, Os::MacOs, false, on), (&[][..], false));
     }
 
     #[test]

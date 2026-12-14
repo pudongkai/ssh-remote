@@ -1,5 +1,5 @@
 //! `WinInjector`: posts the client's input with `SendInput`. The target
-//! monitor is looked up again when the virtual desktop changes and every
+//! monitor (identified by device name, like capture) is looked up again when the virtual desktop changes and every
 //! `REFRESH_INTERVAL`, so resolution changes and hot-plugged monitors move
 //! the mapping along without a new session.
 
@@ -29,6 +29,9 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct WinInjector {
     index: usize,
+    /// GDI device name of the target, fixed once found so the input follows
+    /// the same monitor as capture even when display indexes shift.
+    device: Option<String>,
     desktop: VirtualRect,
     display: Option<DisplayRect>,
     checked_at: Instant,
@@ -93,6 +96,7 @@ impl WinInjector {
     pub fn new(selected: &SelectedDisplay) -> Self {
         let mut injector = WinInjector {
             index: selected.index,
+            device: None,
             desktop: VirtualRect::default(),
             display: None,
             checked_at: Instant::now(),
@@ -103,6 +107,7 @@ impl WinInjector {
         injector.reload(virtual_screen());
         tracing::info!(
             display = selected.index,
+            device = ?injector.device,
             rect = ?injector.display,
             desktop = ?injector.desktop,
             "input injector ready; windows of elevated programs ignore it unless the host runs elevated too"
@@ -121,11 +126,19 @@ impl WinInjector {
 
     fn reload(&mut self, desktop: VirtualRect) {
         self.checked_at = Instant::now();
-        let display = displays::monitor_at(self.index).map(|m| monitor_rect(&m));
+        let monitor = match &self.device {
+            Some(device) => displays::monitor_named(device),
+            None => displays::monitor_at(self.index),
+        };
+        if self.device.is_none() {
+            self.device = monitor.as_ref().map(|m| m.device.clone());
+        }
+        let display = monitor.map(|m| monitor_rect(&m));
         if display != self.display || desktop != self.desktop {
+            let device = self.device.as_deref().unwrap_or("?");
             match display {
-                Some(rect) => tracing::info!(display = self.index, ?rect, ?desktop, "input target updated"),
-                None => tracing::warn!(display = self.index, ?desktop, "input target monitor is gone"),
+                Some(rect) => tracing::info!(display = self.index, device, ?rect, ?desktop, "input target updated"),
+                None => tracing::warn!(display = self.index, device, ?desktop, "input target monitor is gone"),
             }
         }
         self.desktop = desktop;

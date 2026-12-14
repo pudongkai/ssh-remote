@@ -15,6 +15,13 @@ use std::path::{Path, PathBuf};
 /// Log file of the background host service, inside `log_dir()`.
 pub const HOST_LOG_FILE: &str = "sshr-host.log";
 
+/// Windows GUI executable, which runs without a console window.
+pub const WINDOWS_GUI_EXE: &str = "SSHRemote.exe";
+
+/// Windows console executable, used by `sshd`, the command line and as the
+/// askpass helper.
+pub const WINDOWS_CONSOLE_EXE: &str = "sshr.exe";
+
 /// Directories of one user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dirs {

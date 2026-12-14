@@ -119,7 +119,7 @@ impl Responder {
 /// to it, the one meant for printing replies to ssh.
 fn helper_exe() -> OsString {
     let Ok(exe) = std::env::current_exe() else { return "sshr".into() };
-    let console = exe.with_file_name("sshr.exe");
+    let console = exe.with_file_name(sshr_proto::paths::WINDOWS_CONSOLE_EXE);
     if cfg!(windows) && console.is_file() {
         return console.into_os_string();
     }

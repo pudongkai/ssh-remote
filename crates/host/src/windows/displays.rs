@@ -2,7 +2,7 @@
 //! desktop rectangle (physical pixels once the process is per-monitor DPI
 //! aware, see `dpi.rs`), rotation and scale. The list order is the display
 //! index the client picks; capture opens the output by device name and input
-//! injection maps onto the desktop rectangle (`monitor_at`).
+//! injection maps onto the same device's desktop rectangle (`monitor_named`).
 
 use sshr_proto::DisplayInfo;
 
@@ -51,10 +51,11 @@ pub fn sort_by_position<T>(items: &mut [T], monitor: impl Fn(&T) -> &Monitor) {
 }
 
 #[cfg(windows)]
-pub use dxgi::{adapter_name, adapters, enumerate, monitor_at, monitors, outputs, rotation, Output};
+pub use dxgi::{adapter_name, adapters, enumerate, monitor_at, monitor_named, monitors, outputs, rotation, Output};
 
 #[cfg(windows)]
 mod dxgi {
+    use sshr_proto::win_str::from_wide;
     use windows::core::Result;
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
@@ -118,6 +119,12 @@ mod dxgi {
         monitors().into_iter().nth(index)
     }
 
+    /// The monitor whose GDI device name is `device`; capture opens its
+    /// output by the same name.
+    pub fn monitor_named(device: &str) -> Option<Monitor> {
+        monitors().into_iter().find(|m| m.device == device)
+    }
+
     fn describe(output: &IDXGIOutput, adapter: &str) -> Option<Monitor> {
         // SAFETY: valid output.
         let desc = unsafe { output.GetDesc() }.ok()?;
@@ -132,7 +139,7 @@ mod dxgi {
         };
         let r = desc.DesktopCoordinates;
         Some(Monitor {
-            device: utf16(&desc.DeviceName),
+            device: from_wide(&desc.DeviceName),
             adapter: adapter.to_string(),
             left: r.left,
             top: r.top,
@@ -146,7 +153,7 @@ mod dxgi {
     /// The adapter's description, e.g. its GPU model.
     pub fn adapter_name(adapter: &IDXGIAdapter1) -> String {
         // SAFETY: valid adapter.
-        unsafe { adapter.GetDesc1() }.map(|d| utf16(&d.Description)).unwrap_or_else(|_| "unknown".into())
+        unsafe { adapter.GetDesc1() }.map(|d| from_wide(&d.Description)).unwrap_or_else(|_| "unknown".into())
     }
 
     /// DXGI rotation as `Rotation`; unspecified counts as upright.
@@ -157,11 +164,6 @@ mod dxgi {
             DXGI_MODE_ROTATION_ROTATE270 => Rotation::Rotate270,
             _ => Rotation::Identity,
         }
-    }
-
-    fn utf16(buf: &[u16]) -> String {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..end])
     }
 }
 

@@ -71,21 +71,26 @@ Var HostWasEnabled
 !macroend
 
 ; A running executable cannot be opened for writing. The host service runs
-; SSHRemote.exe too, so this is checked after it is stopped.
-!macro DefineWaitUntilClosed PREFIX
-    Function ${PREFIX}WaitUntilClosed
-        ${IfNot} ${FileExists} "$INSTDIR\SSHRemote.exe"
-            Return
-        ${EndIf}
-        retry:
+; SSHRemote.exe too, so this is checked after it is stopped. Returns from the
+; enclosing function with 0 on the stack when the user cancels.
+!macro WaitFileClosed FILE ID MESSAGE
+    ${If} ${FileExists} "$INSTDIR\${FILE}"
+        retry_${ID}:
         ClearErrors
-        FileOpen $0 "$INSTDIR\SSHRemote.exe" a
+        FileOpen $0 "$INSTDIR\${FILE}" a
         ${If} ${Errors}
-            MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "SSHRemote 正在运行。请关闭它的窗口后点“重试”。" /SD IDCANCEL IDRETRY retry
+            MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${MESSAGE}" /SD IDCANCEL IDRETRY retry_${ID}
             Push 0
             Return
         ${EndIf}
         FileClose $0
+    ${EndIf}
+!macroend
+
+!macro DefineWaitUntilClosed PREFIX
+    Function ${PREFIX}WaitUntilClosed
+        !insertmacro WaitFileClosed "SSHRemote.exe" gui "SSHRemote 正在运行。请关闭它的窗口后点“重试”。"
+        !insertmacro WaitFileClosed "sshr.exe" console "sshr 命令行正在运行。请结束它（或关闭运行它的终端窗口）后点“重试”。"
         Push 1
     FunctionEnd
 !macroend

@@ -1,7 +1,7 @@
 //! `WinPlatform`: session checks take the place of macOS permissions, DXGI
 //! Desktop Duplication captures the screen and a dedicated thread keeps the
-//! display awake, `SendInput` injects input. Until the Win32 clipboard exists
-//! the clipboard uses the default backend.
+//! display awake, `SendInput` injects input and the clipboard is synced
+//! through the Win32 clipboard (`NativeClipboard`).
 
 use anyhow::{Context, Result};
 use sshr_clipboard::{ClipboardSync, NativeClipboard};

@@ -106,7 +106,7 @@ mod windows {
     fn try_acquire() -> io::Result<Instance> {
         let sid = local_ipc::current_user_sid()?;
         let endpoint = Endpoint::new(pipe_name_for(&sid, "client"));
-        let name: Vec<u16> = format!(r"Local\sshr-client-{sid}").encode_utf16().chain([0]).collect();
+        let name = sshr_proto::win_str::to_wide(format!(r"Local\sshr-client-{sid}"));
         // SAFETY: NUL-terminated name; the handle is owned right away.
         let mutex = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.map_err(io::Error::from)?;
         // SAFETY: read right after the call that set it.

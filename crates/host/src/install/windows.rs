@@ -11,17 +11,12 @@ mod service;
 
 use std::path::{Path, PathBuf};
 
+use sshr_proto::paths::{WINDOWS_CONSOLE_EXE as CONSOLE_EXE, WINDOWS_GUI_EXE as GUI_EXE};
+
 use super::xml_escape;
 
 #[cfg(windows)]
 pub use service::{install, service_outdated, service_running, task_registered, uninstall, Layout};
-
-/// Name of the GUI executable, which runs without a console window.
-#[cfg_attr(not(windows), allow(dead_code))]
-const GUI_EXE: &str = "SSHRemote.exe";
-/// Name of the console executable that `sshd` and the command line use.
-#[cfg_attr(not(windows), allow(dead_code))]
-const CONSOLE_EXE: &str = "sshr.exe";
 
 /// The task lives in the root folder, where a standard user may create
 /// tasks; the user name keeps tasks of several users on one machine apart.
@@ -47,6 +42,16 @@ pub fn render_task_xml(exe: &Path, args: &[&str], user_sid: &str) -> String {
       <Enabled>true</Enabled>
       <UserId>{sid}</UserId>
     </LogonTrigger>
+    <!-- Brings the service back after it crashed or was ended: a run while
+         it is still running is ignored (MultipleInstancesPolicy). -->
+    <TimeTrigger>
+      <Enabled>true</Enabled>
+      <StartBoundary>2000-01-01T00:00:00</StartBoundary>
+      <Repetition>
+        <Interval>PT5M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </TimeTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">

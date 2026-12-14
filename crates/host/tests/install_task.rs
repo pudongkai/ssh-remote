@@ -57,6 +57,17 @@ fn keeps_running_and_restarts_after_failure() {
 }
 
 #[test]
+fn rechecks_every_five_minutes_forever() {
+    let xml = render();
+    assert_eq!(element(&xml, "TimeTrigger", "Enabled"), "true");
+    assert_eq!(element(&xml, "TimeTrigger", "StartBoundary"), "2000-01-01T00:00:00");
+    assert_eq!(element(&xml, "Repetition", "Interval"), "PT5M");
+    // No <Duration>: the repetition never ends.
+    assert!(!element(&xml, "TimeTrigger", "Repetition").is_empty());
+    assert!(!xml.contains("<Duration>"), "{xml}");
+}
+
+#[test]
 fn declares_utf16_and_the_task_schema() {
     let xml = render();
     assert!(xml.starts_with(r#"<?xml version="1.0" encoding="UTF-16"?>"#), "{xml}");

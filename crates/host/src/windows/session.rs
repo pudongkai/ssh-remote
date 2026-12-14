@@ -7,6 +7,7 @@ use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveCo
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, UOI_NAME,
 };
+use sshr_proto::win_str::from_wide;
 use windows::Win32::Foundation::HANDLE;
 
 /// Name of the desktop users work on.
@@ -64,6 +65,5 @@ fn input_desktop_name() -> Option<String> {
     // SAFETY: `desktop` came from OpenInputDesktop and is closed once.
     let _ = unsafe { CloseDesktop(desktop) };
     name.ok()?;
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..end]))
+    Some(from_wide(&buf))
 }

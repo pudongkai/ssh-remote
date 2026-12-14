@@ -8,9 +8,7 @@
 //! keeps the blocking `Read`/`Write` interface while reads and writes run
 //! side by side.
 
-use std::ffi::OsStr;
 use std::io::{self, Read, Write};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,6 +42,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::{cancelled_error, pipe_name_for, private_pipe_name, wrong_user_error, Endpoint};
+use crate::win_str::to_wide;
 use crate::ShutdownWrite;
 
 /// Kernel buffer size per direction of one pipe instance.
@@ -61,7 +60,7 @@ pub fn host_endpoint() -> io::Result<Endpoint> {
 /// probe connection would start a session on the server. An existing pipe
 /// whose instances are all busy still counts.
 pub fn endpoint_exists(endpoint: &Endpoint) -> bool {
-    let name = wide(endpoint.as_os_str());
+    let name = to_wide(endpoint.as_os_str());
     // SAFETY: `name` is NUL-terminated and outlives the call.
     if unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), 1) }.as_bool() {
         return true;
@@ -112,7 +111,7 @@ impl LocalStream {
     /// Opens the pipe and checks that the serving process runs as this user.
     /// Waits up to two seconds while all instances are busy.
     pub fn connect(endpoint: &Endpoint) -> io::Result<LocalStream> {
-        let name = wide(endpoint.as_os_str());
+        let name = to_wide(endpoint.as_os_str());
         let deadline = Instant::now() + BUSY_WAIT;
         let pipe = loop {
             match open_pipe(&name) {
@@ -272,7 +271,7 @@ impl LocalListener {
     pub fn bind(endpoint: &Endpoint) -> io::Result<LocalListener> {
         let user = TokenUserInfo::current()?;
         let security = PipeSecurity::only(&user.sid_string()?)?;
-        let name = wide(endpoint.as_os_str());
+        let name = to_wide(endpoint.as_os_str());
         let waiting = create_instance(&name, &security, true).map_err(|e| {
             if e.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) {
                 io::Error::new(
@@ -407,7 +406,7 @@ unsafe impl Send for PipeSecurity {}
 
 impl PipeSecurity {
     fn only(sid: &str) -> io::Result<PipeSecurity> {
-        let sddl = wide(OsStr::new(&format!("D:P(A;;GA;;;{sid})")));
+        let sddl = to_wide(format!("D:P(A;;GA;;;{sid})"));
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `sddl` is NUL-terminated; `sd` receives a LocalAlloc'd descriptor.
         unsafe {
@@ -534,10 +533,6 @@ fn raw(handle: &OwnedHandle) -> HANDLE {
 fn owned(handle: HANDLE) -> OwnedHandle {
     // SAFETY: callers pass a freshly created handle that nothing else owns.
     unsafe { OwnedHandle::from_raw_handle(handle.0) }
-}
-
-fn wide(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(Some(0)).collect()
 }
 
 /// Converts an HRESULT that wraps a Win32 error back into that error, so

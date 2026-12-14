@@ -3,10 +3,11 @@
 
 use std::sync::Arc;
 
-use sshr_proto::{DisplayInfo, Hello, Message, Quality, SendQueue};
+use sshr_proto::{DisplayInfo, Hello, Message, Os, Quality, SendQueue};
 
 use sshr_clipboard::ClipboardSync;
 
+use crate::input_common::{caps_lock_keys, CAPS_LOCK};
 use crate::platform::{CaptureConfig, CaptureHandle, InputEvent, InputInjector, Notices, Platform, SelectedDisplay};
 use crate::video::{spawn_encoder, EncoderHandle, FrameSlot};
 
@@ -44,6 +45,10 @@ pub struct Media {
     encoder: Option<EncoderHandle>,
     injector: Option<Box<dyn InputInjector>>,
     clipboard: Box<dyn ClipboardSync>,
+    /// The controller's OS, for converting its Caps Lock convention.
+    client_os: Os,
+    /// Host Caps Lock state as set through this session (see `caps_lock_keys`).
+    caps_on: bool,
     /// Only the first injection error is logged at warn level to avoid flooding.
     input_error_logged: bool,
     stopped: bool,
@@ -76,6 +81,8 @@ impl Media {
             encoder: None,
             injector: None,
             clipboard,
+            client_os: hello.client_os,
+            caps_on: false,
             input_error_logged: false,
             stopped: false,
         };
@@ -132,15 +139,28 @@ impl Media {
                 }
             }
             Message::ReleaseAll => {
+                self.caps_on = false;
                 if let Some(injector) = &mut self.injector {
                     injector.release_all();
                 }
             }
             Message::ClipboardChunk(chunk) => self.clipboard.on_remote_chunk(chunk),
             other => match InputEvent::from_message(&other) {
+                Some(InputEvent::Key { keycode: CAPS_LOCK, down }) => self.inject_caps_lock(down),
                 Some(event) => self.inject(event),
                 None => tracing::warn!(msg = ?other, "unhandled message"),
             },
+        }
+    }
+
+    fn inject_caps_lock(&mut self, down: bool) {
+        let (keys, on) = caps_lock_keys(self.client_os, Os::current(), down, self.caps_on);
+        if keys != [down] {
+            tracing::debug!(client_os = ?self.client_os, down, ?keys, on, "caps lock converted");
+        }
+        self.caps_on = on;
+        for &down in keys {
+            self.inject(InputEvent::Key { keycode: CAPS_LOCK, down });
         }
     }
 
@@ -239,6 +259,8 @@ mod tests {
             encoder: Some(spawn_encoder(Arc::new(FrameSlot::new()), queue.clone(), 30, factory)),
             injector: Some(Box::new(RecordingInjector(log.clone()))),
             clipboard: Box::new(LogClipboard),
+            client_os: Os::current(),
+            caps_on: false,
             input_error_logged: false,
             stopped: false,
         };

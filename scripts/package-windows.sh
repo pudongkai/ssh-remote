@@ -149,7 +149,7 @@ EOF_PY
 
 make_installer() {
     log "creating $SETUP"
-    makensis -V2 -DVERSION="$VERSION" -DVERSION_NUM="$(version_quad "$VERSION")" -DSTAGE="$STAGE" \
+    makensis -V2 -WX -DVERSION="$VERSION" -DVERSION_NUM="$(version_quad "$VERSION")" -DSTAGE="$STAGE" \
         -DICON="$ROOT/packaging/icons/Client.ico" -DOUTFILE="$SETUP" "$ROOT/packaging/windows/installer.nsi"
 }
 

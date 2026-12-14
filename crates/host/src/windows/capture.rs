@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Dxgi::{
 
 use super::convert::{bgra_to_i420, Bgra, Rotation};
 use super::displays;
+use super::session::SessionState;
 use crate::platform::{CaptureConfig, CaptureHandle, FrameSource, Notices};
 use crate::video::{is_minor_change, output_size, FrameSlot, RawFrame};
 
@@ -58,6 +59,7 @@ impl FrameSource for DuplicationSource {
             notices,
             stop: stop_rx,
             blocked: false,
+            off_console_logged: false,
             failures: 0,
             last_frame: None,
         };
@@ -126,6 +128,8 @@ struct Worker {
     stop: Receiver<()>,
     /// The client was told capture is blocked.
     blocked: bool,
+    /// Access denied outside the console session was logged.
+    off_console_logged: bool,
     /// Failures since the last success.
     failures: u32,
     last_frame: Option<Instant>,
@@ -192,16 +196,29 @@ impl Worker {
                 let device = &self.device;
                 tracing::info!(device, "duplication lost (mode change, full-screen program or desktop switch); rebuilding")
             }
-            Failure::AccessDenied => {
-                tracing::debug!(device = %self.device, "secure desktop shown (lock screen or UAC prompt); waiting");
-                self.set_blocked(true);
-            }
+            Failure::AccessDenied => self.access_denied(),
             Failure::OutputMissing if first => tracing::warn!(device = %self.device, "display not attached; waiting for it"),
             Failure::Other(e) if first => tracing::warn!(device = %self.device, error = %e, "desktop duplication failed; retrying"),
             Failure::OutputMissing | Failure::Other(_) => {
                 tracing::debug!(device = %self.device, ?failure, failures = self.failures, "desktop duplication still failing")
             }
         }
+    }
+
+    /// Access is denied on the lock screen or a UAC prompt, which the client
+    /// is told about, and also when this process is not in the console
+    /// session (session 0, remote desktop, a background user), which no
+    /// notice can fix, so that is only logged.
+    fn access_denied(&mut self) {
+        let session = SessionState::current();
+        if !session.on_console() {
+            if !std::mem::replace(&mut self.off_console_logged, true) {
+                tracing::warn!(device = %self.device, ?session, "capture denied: not in the active console session; waiting");
+            }
+            return;
+        }
+        tracing::debug!(device = %self.device, "secure desktop shown (lock screen or UAC prompt); waiting");
+        self.set_blocked(true);
     }
 
     /// Tells the client when capture becomes blocked or works again.

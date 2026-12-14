@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use sshr_proto::local_ipc::{self, Endpoint, LocalStream};
+use sshr_proto::win_str::from_wide;
 use sshr_proto::{paths, process};
 use windows::core::PWSTR;
 use windows::Win32::System::WindowsProgramming::GetUserNameW;
@@ -239,6 +240,5 @@ fn user_name() -> Result<String> {
     let mut len = buf.len() as u32;
     // SAFETY: `buf` has room for `len` UTF-16 units including the terminator.
     unsafe { GetUserNameW(Some(PWSTR(buf.as_mut_ptr())), &mut len) }.context("GetUserNameW")?;
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Ok(String::from_utf16_lossy(&buf[..end]))
+    Ok(from_wide(&buf))
 }

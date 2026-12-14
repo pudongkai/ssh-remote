@@ -27,7 +27,7 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId;
 
 use crate::askpass::{AskOutcome, Responder};
-use crate::cli::{Args, RemoteOs};
+use crate::cli::{windows_command_not_found, Args, RemoteOs};
 use crate::decode::FrameSlot;
 use crate::egui_window::EguiWindow;
 use crate::home::{ConnState, HomeAction, HomeUi, Note};
@@ -335,8 +335,11 @@ impl Shell {
             _ => None,
         };
         let ended = matches!(event, Event::Ended(_));
-        // A failed first try may be retried at once; waiting would only delay it.
-        let may_retry = matches!(&event, Event::Ended(EndReason::HandshakeFailed(_))) && active.args.detects_remote_os();
+        // A first try that hit a Windows shell is retried at once; any other
+        // failure stays on screen for `EXIT_DELAY` so its reason can be read.
+        let may_retry = matches!(&event, Event::Ended(EndReason::HandshakeFailed(_)))
+            && active.args.detects_remote_os()
+            && windows_command_not_found(active.process.exit_code(), &active.process.stderr_tail().lines());
         if let Some(view) = &mut active.view {
             view.session_event(event);
         }
