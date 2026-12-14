@@ -178,8 +178,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
 }
 
 /// Full-width row for a recent host: initial on a brand-coloured disc, the
-/// name, and on hover a connect hint and a remove button.
-pub fn host_row(ui: &mut Ui, host: &str, enabled: bool) -> RowClick {
+/// name with its system when known, and on hover a connect hint and a remove button.
+pub fn host_row(ui: &mut Ui, host: &str, system: Option<&str>, enabled: bool) -> RowClick {
     let p = palette(ui);
     let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     let remove_rect = Rect::from_center_size(pos2(rect.right() - 10.0, rect.center().y), vec2(24.0, 24.0));
@@ -194,7 +194,10 @@ pub fn host_row(ui: &mut Ui, host: &str, enabled: bool) -> RowClick {
     painter.circle_stroke(center, 14.0, Stroke::new(1.0, brand::CYAN.gamma_multiply(0.5)));
     painter.text(center, Align2::CENTER_CENTER, host_initial(host), title_font(ui.ctx(), 13.0), Color32::WHITE);
     let name_color = if enabled { p.text } else { p.muted };
-    painter.text(pos2(rect.left() + 38.0, rect.center().y), Align2::LEFT_CENTER, host, FontId::proportional(14.0), name_color);
+    let name = painter.text(pos2(rect.left() + 38.0, rect.center().y), Align2::LEFT_CENTER, host, FontId::proportional(14.0), name_color);
+    if let Some(system) = system {
+        painter.text(pos2(name.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, system, FontId::proportional(12.0), p.muted);
+    }
     if hovered {
         let remove_color = if remove.hovered() { p.red } else { p.muted };
         painter.text(remove_rect.center(), Align2::CENTER_CENTER, "×", FontId::proportional(18.0), remove_color);

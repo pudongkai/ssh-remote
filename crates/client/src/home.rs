@@ -1,11 +1,13 @@
-//! Home window content: connect to another Mac, default video settings, and
-//! whether this Mac can be controlled. Drawing returns the user's actions;
+//! Home window content: connect to another computer, default video settings,
+//! and whether this computer can be controlled. Drawing returns the user's actions;
 //! the event loop carries them out and reports back through the pub fields.
 
 use egui::{vec2, Color32, Frame, Margin, RichText, TextEdit, Ui};
 use sshr_proto::Quality;
 
+use crate::cli::RemoteOs;
 use crate::host_service::{HostOp, HostStatus, SettingsPane};
+use crate::keychain;
 use crate::launcher::validate_target;
 use crate::menu::{quality_label, FPS_CHOICES};
 use crate::banner::banner;
@@ -14,6 +16,13 @@ use crate::theme::{brand, palette};
 use crate::widgets::{
     divider, footnote, host_row, message_box, primary_button, row, row_title, row_with_height, secondary_button, section, section_gap,
     segmented, status_dot, status_row, RowClick, CONTROL_HEIGHT, TALL_ROW_HEIGHT,
+};
+
+/// Under the default video settings: they also apply to the current connection.
+const DEFAULTS_NOTE: &str = if cfg!(target_os = "macos") {
+    "新连接使用这里的设置，连接中修改也会立即应用到当前连接；菜单栏“设置”只改当前连接。"
+} else {
+    "新连接使用这里的设置，连接中修改也会立即应用到当前连接。"
 };
 
 /// Width of the column right of the text fields: the connect button and the
@@ -27,8 +36,11 @@ pub enum HomeAction {
     Connect { target: String, password: Option<String>, remember: bool },
     Disconnect,
     Forget(String),
-    /// Default quality or frame rate changed; `prefs` holds the new values.
+    /// Default quality or frame rate changed; `prefs` holds the new values,
+    /// which also apply to the current connection.
     DefaultsChanged,
+    /// Swapping Ctrl and Cmd/Win was turned on or off for `target`; `prefs` already holds it.
+    SwapChanged { target: String, swap: bool },
     Host(HostOp),
     OpenSettings(SettingsPane),
 }
@@ -116,15 +128,15 @@ impl HomeUi {
                 let (status, dot) = self.banner_status(ui);
                 banner(ui, (&status, dot));
                 ui.add_space(8.0);
-                section(ui, "连接到 Mac", None, |ui| self.connect_card(ui, &mut actions));
+                section(ui, "连接其他电脑", None, |ui| self.connect_card(ui, &mut actions));
                 self.recent_section(ui, &mut actions);
                 section_gap(ui);
                 section(ui, "默认画质与帧率", None, |ui| self.defaults_card(ui, &mut actions));
-                footnote(ui, "新连接使用这里的设置；连接中可在菜单栏“设置”里临时切换。");
+                footnote(ui, DEFAULTS_NOTE);
                 section_gap(ui);
                 let badge = self.host_badge(ui);
                 section(ui, "本机被控", Some(badge), |ui| self.host_card(ui, &mut actions));
-                footnote(ui, "启用后，其他 Mac 可以通过 SSH 查看和控制这台 Mac。");
+                footnote(ui, "启用后，其他电脑可以通过 SSH 查看和控制这台电脑。");
                 section_gap(ui);
                 ui.vertical_centered(|ui| {
                     let version = concat!("SSHRemote v", env!("CARGO_PKG_VERSION"));
@@ -157,8 +169,10 @@ impl HomeUi {
             }
             submit |= submitted(ui, &field);
             ui.add_enabled(idle, egui::Checkbox::new(&mut self.remember_password, RichText::new("记住密码").size(13.0)))
-                .on_hover_text("连接成功后把密码存到钥匙串，下次直接使用");
+                .on_hover_text(format!("连接成功后把密码存到{}，下次直接使用", keychain::STORE_NAME));
         });
+        ui.add_space(8.0);
+        self.swap_checkbox(ui, actions);
         if submit && idle {
             let password = Some(std::mem::take(&mut self.password)).filter(|p| !p.is_empty());
             self.request_connect(self.target.clone(), password, actions);
@@ -168,6 +182,20 @@ impl HomeUi {
         if let Some(note) = &self.conn_note {
             note.show(ui);
             ui.add_space(14.0);
+        }
+    }
+
+    /// Per-target switch for swapping Ctrl and Cmd/Win, for the target in the field.
+    fn swap_checkbox(&mut self, ui: &mut Ui, actions: &mut Vec<HomeAction>) {
+        let target = validate_target(&self.target).ok();
+        let mut swap = target.as_ref().is_none_or(|t| self.prefs.swap_modifiers(t));
+        let label = RichText::new("跨系统时交换 Ctrl 和 Cmd").size(13.0);
+        let hint = "Mac 与 Windows 互连时，按自己习惯的 Cmd+C 或 Ctrl+C 复制；按主机分别记住。\
+                    需要在被控端用 Control 键（如终端里的 Ctrl+C）时可关掉";
+        let response = ui.add_enabled(target.is_some(), egui::Checkbox::new(&mut swap, label)).on_hover_text(hint);
+        if let (true, Some(target)) = (response.changed(), target) {
+            self.prefs.set_swap_modifiers(&target, swap);
+            actions.push(HomeAction::SwapChanged { target, swap });
         }
     }
 
@@ -210,7 +238,7 @@ impl HomeUi {
                 if i > 0 {
                     divider(ui);
                 }
-                match host_row(ui, &target, idle) {
+                match host_row(ui, &target, system_label(self.prefs.remote_os(&target)), idle) {
                     RowClick::Open => {
                         self.target = target.clone();
                         self.request_connect(target, None, actions);
@@ -262,6 +290,9 @@ impl HomeUi {
 
     fn host_badge(&self, ui: &Ui) -> (&'static str, Color32) {
         let p = palette(ui);
+        if cfg!(windows) {
+            return ("暂不支持", p.muted);
+        }
         match self.host {
             None => ("检查中", p.muted),
             Some(s) if !s.running => ("未启用", p.muted),
@@ -271,6 +302,17 @@ impl HomeUi {
     }
 
     fn host_card(&mut self, ui: &mut Ui, actions: &mut Vec<HomeAction>) {
+        if cfg!(windows) {
+            let text = RichText::new("本机被控将在后续版本提供。").size(13.0).color(palette(ui).muted);
+            row(
+                ui,
+                |ui| {
+                    ui.label(text);
+                },
+                |_| {},
+            );
+            return;
+        }
         match self.host {
             None => row(ui, |ui| busy_line(ui, "正在检查…"), |_| {}),
             Some(status) => host_status_rows(ui, status, actions),
@@ -347,6 +389,15 @@ fn host_status_rows(ui: &mut Ui, s: HostStatus, actions: &mut Vec<HomeAction>) {
     divider(ui);
     if status_row(ui, "远程登录（SSH）", s.remote_login, ("已开启", "未开启"), fix) {
         actions.push(HomeAction::OpenSettings(SettingsPane::RemoteLogin));
+    }
+}
+
+/// Shown next to a recent target whose system is known.
+fn system_label(os: RemoteOs) -> Option<&'static str> {
+    match os {
+        RemoteOs::Macos => Some("Mac"),
+        RemoteOs::Windows => Some("Windows"),
+        RemoteOs::Auto => None,
     }
 }
 

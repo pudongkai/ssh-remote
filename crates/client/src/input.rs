@@ -6,17 +6,27 @@ use winit::platform::scancode::PhysicalKeyExtScancode;
 
 /// Key press/release as a macOS virtual keycode. Auto-repeat arrives as
 /// another press, which the remote treats as a repeat. Keys without a
-/// scancode are ignored.
+/// scancode or without a mac counterpart are ignored.
 pub fn key_message(event: &KeyEvent) -> Option<Message> {
     let Some(code) = event.physical_key.to_scancode() else {
         tracing::debug!(key = ?event.physical_key, "key has no scancode, ignored");
         return None;
     };
-    let Ok(keycode) = u16::try_from(code) else {
-        tracing::debug!(code, "scancode out of range, ignored");
+    let Some(keycode) = mac_keycode(code, Os::current()) else {
+        tracing::debug!(code, "key has no mac keycode, ignored");
         return None;
     };
     Some(Message::Key { keycode, down: event.state == ElementState::Pressed })
+}
+
+/// The mac keycode for winit's scancode: on macOS the scancode already is
+/// one; on Windows it is a PC scancode (extended keys as `0xE0xx`) looked
+/// up in the shared table.
+fn mac_keycode(scancode: u32, os: Os) -> Option<u16> {
+    match os {
+        Os::Windows => sshr_proto::keymap::win_scancode_to_mac(scancode),
+        _ => u16::try_from(scancode).ok(),
+    }
 }
 
 /// macOS virtual keycodes of the swapped modifiers.
@@ -121,6 +131,18 @@ mod tests {
                 assert_eq!(swap_modifiers(key, client, host, enabled), key, "{client:?} -> {host:?} enabled={enabled}");
             }
         }
+    }
+
+    #[test]
+    fn scancodes_become_mac_keycodes() {
+        assert_eq!(mac_keycode(KVK_ANSI_C as u32, Os::MacOs), Some(KVK_ANSI_C));
+        assert_eq!(mac_keycode(0x1_0000, Os::MacOs), None);
+        // PC scancodes: C, left Ctrl, right Ctrl (extended), left Win (extended).
+        assert_eq!(mac_keycode(0x2E, Os::Windows), Some(KVK_ANSI_C));
+        assert_eq!(mac_keycode(0x1D, Os::Windows), Some(KVK_CONTROL));
+        assert_eq!(mac_keycode(0xE01D, Os::Windows), Some(KVK_RIGHT_CONTROL));
+        assert_eq!(mac_keycode(0xE05B, Os::Windows), Some(KVK_COMMAND));
+        assert_eq!(mac_keycode(0xE0FF, Os::Windows), None);
     }
 
     #[test]

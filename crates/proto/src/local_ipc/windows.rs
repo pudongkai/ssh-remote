@@ -54,7 +54,13 @@ const BUSY_WAIT: Duration = Duration::from_secs(2);
 
 /// `\\.\pipe\sshr-host-<SID>`.
 pub fn host_endpoint() -> io::Result<Endpoint> {
-    Ok(Endpoint::new(pipe_name_for(&TokenUserInfo::current()?.sid_string()?, "host")))
+    Ok(Endpoint::new(pipe_name_for(&current_user_sid()?, "host")))
+}
+
+/// String form (`S-1-5-21-...`) of the current user's SID, for names that
+/// must differ between users of one machine.
+pub fn current_user_sid() -> io::Result<String> {
+    TokenUserInfo::current()?.sid_string()
 }
 
 // ---------------------------------------------------------------------------

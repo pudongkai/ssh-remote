@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use sshr_proto::{Message, NoticeKind, Os, Quality};
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::decode::FrameSlot;
@@ -22,8 +23,8 @@ use crate::session::{Connected, EndReason, Event};
 const TITLE_INTERVAL: Duration = Duration::from_secs(1);
 /// Share of the monitor the window may cover initially.
 const MAX_SCREEN_SHARE: f64 = 0.9;
-/// Whether Ctrl and Cmd/Win are swapped when the two ends run different systems.
-const SWAP_MODIFIERS: bool = true;
+/// A close request this soon after Alt+F4 came from the key, not the user.
+const ALT_F4_WINDOW: Duration = Duration::from_millis(500);
 
 pub struct SessionView {
     label: String,
@@ -41,10 +42,24 @@ pub struct SessionView {
     /// Video settings last requested from the host.
     quality: Quality,
     target_fps: u32,
+    /// Whether Ctrl and Cmd/Win are swapped when the two ends run different systems.
+    swap_modifiers: bool,
+    modifiers: ModifiersState,
+    /// When Alt+F4 was last pressed, which Windows turns into a close request.
+    alt_f4_at: Option<Instant>,
+}
+
+/// What the window opens with.
+pub struct ViewOptions {
+    pub label: String,
+    pub quality: Quality,
+    pub fps: u32,
+    pub swap_modifiers: bool,
 }
 
 impl SessionView {
-    pub fn open(event_loop: &ActiveEventLoop, label: String, quality: Quality, fps: u32, slot: Arc<FrameSlot>) -> Result<Self> {
+    pub fn open(event_loop: &ActiveEventLoop, options: ViewOptions, slot: Arc<FrameSlot>) -> Result<Self> {
+        let ViewOptions { label, quality, fps, swap_modifiers } = options;
         let attrs = Window::default_attributes()
             .with_title(format!("sshr - {label}"))
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
@@ -66,6 +81,9 @@ impl SessionView {
             next_title: Instant::now(),
             quality,
             target_fps: fps,
+            swap_modifiers,
+            modifiers: ModifiersState::empty(),
+            alt_f4_at: None,
         };
         view.update_title();
         Ok(view)
@@ -82,17 +100,14 @@ impl SessionView {
     /// Handles an event of this window. Returns false once the user closed it.
     pub fn window_event(&mut self, event: WindowEvent) -> bool {
         match event {
-            WindowEvent::CloseRequested => return false,
+            WindowEvent::CloseRequested => return self.close_was_alt_f4(),
             WindowEvent::Resized(size) => {
                 self.renderer.resize(size.width, size.height);
                 self.window.request_redraw();
             }
             WindowEvent::RedrawRequested => self.redraw(),
-            WindowEvent::KeyboardInput { event, .. } => {
-                if let Some(msg) = key_message(&event) {
-                    self.send(self.swap_key(msg));
-                }
-            }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::KeyboardInput { event, .. } => self.key_input(&event),
             WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position.x, position.y),
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(msg) = button_message(button, state) {
@@ -147,11 +162,44 @@ impl SessionView {
         self.next_title
     }
 
+    /// Turns swapping Ctrl and Cmd/Win on or off for this connection.
+    pub fn set_swap_modifiers(&mut self, swap: bool) {
+        if swap != self.swap_modifiers {
+            // Keys held under the old mapping would be released under the new one.
+            self.send(Message::ReleaseAll);
+            self.swap_modifiers = swap;
+            let host_os = self.connected.as_ref().map(|c| c.host_os);
+            tracing::info!(swap, ?host_os, "modifier swap setting changed");
+        }
+    }
+
+    fn key_input(&mut self, event: &KeyEvent) {
+        let alt_f4 = event.physical_key == PhysicalKey::Code(KeyCode::F4) && self.modifiers.alt_key();
+        if alt_f4 && event.state == ElementState::Pressed {
+            self.alt_f4_at = Some(Instant::now());
+        }
+        if let Some(msg) = key_message(event) {
+            self.send(self.swap_key(msg));
+        }
+    }
+
+    /// Windows closes a window on Alt+F4 after the key events arrived; that
+    /// shortcut belongs to the remote, so the close request is ignored.
+    /// Returns whether the window stays open.
+    fn close_was_alt_f4(&mut self) -> bool {
+        let recent = self.alt_f4_at.take().is_some_and(|t| t.elapsed() < ALT_F4_WINDOW);
+        let keep = cfg!(windows) && recent;
+        if keep {
+            tracing::info!("Alt+F4 forwarded to the remote, window stays open");
+        }
+        keep
+    }
+
     /// Applies the modifier swap for the connected host's system.
     fn swap_key(&self, msg: Message) -> Message {
         match (msg, &self.connected) {
             (Message::Key { keycode, down }, Some(c)) => {
-                Message::Key { keycode: swap_modifiers(keycode, Os::current(), c.host_os, SWAP_MODIFIERS), down }
+                Message::Key { keycode: swap_modifiers(keycode, Os::current(), c.host_os, self.swap_modifiers), down }
             }
             (msg, _) => msg,
         }
@@ -202,7 +250,7 @@ impl SessionView {
         let (width, height) = fit_size((c.display.width_pt, c.display.height_pt), limit);
         let _ = self.window.request_inner_size(LogicalSize::new(width, height));
         aspect::lock_aspect_ratio(&self.window, c.display.width_pt, c.display.height_pt);
-        let swapped = modifiers_swapped(Os::current(), c.host_os, SWAP_MODIFIERS);
+        let swapped = modifiers_swapped(Os::current(), c.host_os, self.swap_modifiers);
         tracing::info!(host_os = ?c.host_os, swapped, "modifier swap decided");
         self.connected = Some(c);
         self.update_title();

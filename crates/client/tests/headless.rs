@@ -2,15 +2,16 @@
 
 mod common;
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{host_binary, SSHR};
+use common::{host_binary, shell_word, SSHR};
 
 #[test]
 fn headless_decodes_frames_from_fake_host() {
     let host = host_binary();
-    let command = format!("'{}' serve --stdio --fake-capture", host.display());
+    let command = format!("{} serve --stdio --fake-capture", shell_word(&host));
     let start = Instant::now();
     let mut cmd = Command::new(SSHR);
     // Keep the client's clipboard sync off the system clipboard.
@@ -30,7 +31,7 @@ fn headless_decodes_frames_from_fake_host() {
 /// The app ships one executable: `sshr host serve` is the host side.
 #[test]
 fn headless_decodes_frames_from_sshr_host_subcommand() {
-    let command = format!("'{SSHR}' host serve --stdio --fake-capture");
+    let command = format!("{} host serve --stdio --fake-capture", shell_word(Path::new(SSHR)));
     let mut cmd = Command::new(SSHR);
     #[cfg(target_os = "macos")]
     let pasteboard = sshr_clipboard::test_support::TestPasteboard::new("headless-merged");

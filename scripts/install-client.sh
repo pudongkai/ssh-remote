@@ -4,4 +4,4 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cargo install --locked --path "$ROOT/crates/client" "$@"
+cargo install --locked --path "$ROOT/crates/client" --bin sshr "$@"

@@ -1,8 +1,10 @@
-//! System fonts for the egui windows, matching native macOS text: SF Pro for
-//! Latin letters and digits, PingFang SC for Chinese (Hiragino Sans GB when
-//! PingFang is missing), each in a regular and a semibold weight. egui's own
-//! fonts have no Chinese glyphs and stay as the last fallback for symbols.
+//! System fonts for the egui windows, matching native text: on macOS SF Pro
+//! for Latin letters and digits and PingFang SC for Chinese (Hiragino Sans GB
+//! when PingFang is missing); on Windows Segoe UI and Microsoft YaHei UI.
+//! Each comes in a regular and a semibold (or bold) weight. egui's own fonts
+//! have no Chinese glyphs and stay as the last fallback for symbols.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,42 +17,59 @@ const SF_PRO: &str = "/System/Library/Fonts/SFNS.ttf";
 /// hash, so it is looked up under this root.
 const ASSET_ROOT: &str = "/System/Library/AssetsV2";
 
-/// A face inside a font collection, with the downward shift (as a fraction of
-/// the font size) that centres it in egui's line box next to SF Pro.
-struct Cjk {
+/// One face of a font file.
+#[derive(Debug, Clone, PartialEq)]
+struct Face {
     path: PathBuf,
-    regular: u32,
-    semibold: u32,
+    /// Index inside a font collection (`.ttc`).
+    index: u32,
+    /// `wght` axis value for a variable font.
+    weight: Option<f32>,
+    /// Downward shift, as a fraction of the font size, that centres the face
+    /// in egui's line box next to the Latin font.
     y_offset: f32,
 }
 
+impl Face {
+    fn new(path: PathBuf, index: u32) -> Face {
+        Face { path, index, weight: None, y_offset: 0.0 }
+    }
+}
+
+/// Regular and semibold faces of one script.
+#[derive(Debug, Clone, PartialEq)]
+struct Pair {
+    regular: Face,
+    semibold: Face,
+}
+
+/// The fonts to load, Latin first.
+#[derive(Debug, Clone, PartialEq)]
+struct Plan {
+    latin: Option<Pair>,
+    cjk: Option<Pair>,
+}
+
 pub fn install(ctx: &egui::Context) {
+    let plan = if cfg!(windows) { windows_plan(&windows_dir()) } else { mac_plan() };
     let mut fonts = FontDefinitions::default();
+    let mut files = FontFiles::default();
     let mut regular = Vec::new();
     let mut semibold = Vec::new();
-
-    if let Ok(bytes) = std::fs::read(SF_PRO) {
-        fonts.font_data.insert("sf".into(), Arc::new(sf_face(&bytes, 400.0)));
-        fonts.font_data.insert("sf-semibold".into(), Arc::new(sf_face(&bytes, 600.0)));
-        regular.push("sf".to_string());
-        semibold.push("sf-semibold".to_string());
-    } else {
-        tracing::warn!("SF Pro not found; Latin text uses the Chinese font");
+    for (name, pair) in [("latin", &plan.latin), ("cjk", &plan.cjk)] {
+        let Some(pair) = pair else { continue };
+        let (Some(r), Some(b)) = (files.face(&pair.regular), files.face(&pair.semibold)) else {
+            tracing::warn!(script = name, path = %pair.regular.path.display(), "system font not found");
+            continue;
+        };
+        fonts.font_data.insert(name.into(), Arc::new(r));
+        fonts.font_data.insert(format!("{name}-semibold"), Arc::new(b));
+        regular.push(name.to_string());
+        semibold.push(format!("{name}-semibold"));
+        tracing::debug!(script = name, path = %pair.regular.path.display(), "font loaded");
     }
-
-    match find_cjk().and_then(|cjk| Some((std::fs::read(&cjk.path).ok()?, cjk))) {
-        Some((bytes, cjk)) => {
-            let face = |index| {
-                let tweak = FontTweak { y_offset_factor: cjk.y_offset, ..FontTweak::default() };
-                FontData { index, tweak, ..FontData::from_owned(bytes.clone()) }
-            };
-            fonts.font_data.insert("cjk".into(), Arc::new(face(cjk.regular)));
-            fonts.font_data.insert("cjk-semibold".into(), Arc::new(face(cjk.semibold)));
-            regular.push("cjk".to_string());
-            semibold.push("cjk-semibold".to_string());
-            tracing::debug!(path = %cjk.path.display(), "CJK font loaded");
-        }
-        None => tracing::warn!("no CJK system font found; Chinese text will not render"),
+    if !regular.iter().any(|f| f == "cjk") {
+        tracing::warn!("no CJK system font found; Chinese text will not render");
     }
 
     let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
@@ -66,19 +85,51 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// SF Pro is a variable font; the weight is chosen with the `wght` axis.
-fn sf_face(bytes: &[u8], weight: f32) -> FontData {
-    let tweak = FontTweak { coords: VariationCoords::new([("wght", weight)]), ..FontTweak::default() };
-    FontData { tweak, ..FontData::from_owned(bytes.to_vec()) }
+/// Font files read so far; a collection or variable font serves several faces.
+#[derive(Default)]
+struct FontFiles(HashMap<PathBuf, Option<Vec<u8>>>);
+
+impl FontFiles {
+    fn face(&mut self, face: &Face) -> Option<FontData> {
+        let bytes = self.0.entry(face.path.clone()).or_insert_with(|| std::fs::read(&face.path).ok()).clone()?;
+        let mut tweak = FontTweak { y_offset_factor: face.y_offset, ..FontTweak::default() };
+        if let Some(weight) = face.weight {
+            tweak.coords = VariationCoords::new([("wght", weight)]);
+        }
+        Some(FontData { index: face.index, tweak, ..FontData::from_owned(bytes) })
+    }
 }
 
-fn find_cjk() -> Option<Cjk> {
-    if let Some(path) = find_pingfang(Path::new(ASSET_ROOT)) {
+/// SF Pro (a variable font, weight chosen with the `wght` axis) and PingFang
+/// SC or Hiragino Sans GB.
+fn mac_plan() -> Plan {
+    let sf = |weight| Face { weight: Some(weight), ..Face::new(SF_PRO.into(), 0) };
+    let latin = Some(Pair { regular: sf(400.0), semibold: sf(600.0) });
+    let cjk_face = |path: &PathBuf, index, y_offset| Face { y_offset, ..Face::new(path.clone(), index) };
+    let cjk = if let Some(path) = find_pingfang(Path::new(ASSET_ROOT)) {
         // PingFang.ttc: HK, MO, TC, SC for each weight; SC Regular is 3, SC Semibold 11.
-        return Some(Cjk { path, regular: 3, semibold: 11, y_offset: 0.06 });
+        Some(Pair { regular: cjk_face(&path, 3, 0.06), semibold: cjk_face(&path, 11, 0.06) })
+    } else {
+        let hiragino = PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc");
+        hiragino.exists().then(|| Pair { regular: cjk_face(&hiragino, 0, 0.16), semibold: cjk_face(&hiragino, 2, 0.16) })
+    };
+    Plan { latin, cjk }
+}
+
+/// Segoe UI (`segoeui.ttf`, `seguisb.ttf`) and Microsoft YaHei UI, which is
+/// face 1 of `msyh.ttc` / `msyhbd.ttc` (face 0 is Microsoft YaHei).
+fn windows_plan(windir: &Path) -> Plan {
+    let fonts = windir.join("Fonts");
+    let face = |file: &str, index| Face::new(fonts.join(file), index);
+    Plan {
+        latin: Some(Pair { regular: face("segoeui.ttf", 0), semibold: face("seguisb.ttf", 0) }),
+        cjk: Some(Pair { regular: face("msyh.ttc", 1), semibold: face("msyhbd.ttc", 1) }),
     }
-    let hiragino = PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc");
-    hiragino.exists().then_some(Cjk { path: hiragino, regular: 0, semibold: 2, y_offset: 0.16 })
+}
+
+/// `%WINDIR%`, else `%SystemRoot%`, else `C:\Windows`.
+fn windows_dir() -> PathBuf {
+    std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")).map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
 }
 
 /// `<root>/com_apple_MobileAsset_Font*/<hash>.asset/AssetData/PingFang.ttc`
@@ -89,4 +140,29 @@ fn find_pingfang(root: &Path) -> Option<PathBuf> {
         .flat_map(|assets| assets.flatten())
         .map(|asset| asset.path().join("AssetData/PingFang.ttc"))
         .find(|path| path.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_fonts_come_from_the_fonts_folder() {
+        let windir = Path::new("C:/Windows");
+        let plan = windows_plan(windir);
+        let latin = plan.latin.unwrap();
+        let cjk = plan.cjk.unwrap();
+        assert_eq!(latin.regular.path, windir.join("Fonts").join("segoeui.ttf"));
+        assert_eq!(latin.semibold.path, windir.join("Fonts").join("seguisb.ttf"));
+        assert_eq!((cjk.regular.path.file_name().unwrap(), cjk.regular.index), ("msyh.ttc".as_ref(), 1));
+        assert_eq!((cjk.semibold.path.file_name().unwrap(), cjk.semibold.index), ("msyhbd.ttc".as_ref(), 1));
+        assert!(latin.regular.weight.is_none() && cjk.regular.weight.is_none());
+    }
+
+    #[test]
+    fn mac_latin_font_is_variable_sf_pro() {
+        let latin = mac_plan().latin.unwrap();
+        assert_eq!(latin.regular.path, Path::new(SF_PRO));
+        assert_eq!((latin.regular.weight, latin.semibold.weight), (Some(400.0), Some(600.0)));
+    }
 }

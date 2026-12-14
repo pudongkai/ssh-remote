@@ -24,7 +24,7 @@ pub fn banner(ui: &mut Ui, status: (&str, Color32)) {
     let text_left = logo_rect.right() + 16.0;
     let title_font = title_font(ui.ctx(), 22.0);
     painter.text(pos2(text_left, rect.center().y - 4.0), Align2::LEFT_BOTTOM, "SSH Remote", title_font, Color32::WHITE);
-    let tagline = "通过 SSH 查看和控制另一台 Mac";
+    let tagline = "通过 SSH 查看和控制另一台电脑";
     let tagline_color = Color32::from_white_alpha(170);
     painter.text(pos2(text_left, rect.center().y + 4.0), Align2::LEFT_TOP, tagline, FontId::proportional(13.0), tagline_color);
 

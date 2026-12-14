@@ -3,10 +3,17 @@
 //!
 //! Command line mode connects at start and exits when the session ends; home
 //! mode (opened from Finder) shows the home window, which can start sessions
-//! and stays open after they end. Closing the home window only hides it, as
-//! usual on macOS: the app quits from the menu or with Cmd+Q in the home
-//! window (the remote window forwards Cmd+Q), and a Dock icon click shows
-//! the window again.
+//! and stays open after they end. On macOS closing the home window only
+//! hides it, as usual there: the app quits from the menu or with Cmd+Q in
+//! the home window (the remote window forwards Cmd+Q), and a Dock icon click
+//! shows the window again. Windows has no Dock to bring it back, so closing
+//! the home window quits there, ending the session first.
+//!
+//! The remote system decides the remote command. For a host whose system is
+//! not known yet, the macOS command goes first; when a Windows shell answers
+//! that it has no such command, the connection is made once more with the
+//! Windows command. The system the host reports in its handshake is
+//! remembered per target.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +27,7 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId;
 
 use crate::askpass::{AskOutcome, Responder};
-use crate::cli::Args;
+use crate::cli::{Args, RemoteOs};
 use crate::decode::FrameSlot;
 use crate::egui_window::EguiWindow;
 use crate::home::{ConnState, HomeAction, HomeUi, Note};
@@ -29,9 +36,10 @@ use crate::keychain;
 use crate::launcher::{failure_message, failure_summary};
 use crate::menu::{MenuAction, SettingsMenu};
 use crate::prefs::Prefs;
-use crate::remote::StderrTail;
-use crate::session::{Event, EventSink, Session};
-use crate::view::SessionView;
+use crate::remote::RemoteProcess;
+use crate::session::{EndReason, Event, EventSink, Session};
+use crate::single_instance;
+use crate::view::{SessionView, ViewOptions};
 use crate::{start_session, Outcome};
 
 /// How long the disconnect reason stays in the title before command line mode exits.
@@ -45,7 +53,7 @@ pub enum UiEvent {
     Stopped { id: u64, outcome: Outcome },
     Menu(MenuAction),
     Host(HostReply),
-    /// The Dock icon was clicked.
+    /// The Dock icon was clicked, or (Windows) the app was opened again.
     Reopen,
 }
 
@@ -70,11 +78,15 @@ pub fn run_cli(args: &Args) -> Result<Outcome> {
     shell.cli_result.unwrap_or_else(|| Err(anyhow!("window closed before connecting")))
 }
 
-/// Shows the home window until the user closes it.
-pub fn run_home() -> Result<()> {
+/// Shows the home window until the user closes it (Windows) or quits.
+pub fn run_home(mut instance: single_instance::Guard) -> Result<()> {
     let event_loop = create_event_loop()?;
     let proxy = event_loop.create_proxy();
     crate::reopen::install(move || {
+        let _ = proxy.send_event(UiEvent::Reopen);
+    });
+    let proxy = event_loop.create_proxy();
+    instance.listen(move || {
         let _ = proxy.send_event(UiEvent::Reopen);
     });
     let mut shell = Shell::new(event_loop.create_proxy(), true);
@@ -96,9 +108,11 @@ struct Home {
 struct Active {
     id: u64,
     target: String,
+    /// What the session was started with, for a retry with the Windows command.
+    args: Args,
     view: Option<SessionView>,
     session: Option<Session>,
-    stderr: StderrTail,
+    process: RemoteProcess,
     /// Command line mode: when to exit after the session ended.
     close_at: Option<Instant>,
     /// Home mode: answers ssh's password and host key questions.
@@ -126,6 +140,15 @@ impl Login {
                 let saved = keychain::load(target);
                 Login { from_keychain: saved.is_some(), password: saved, remember: true }
             }
+        }
+    }
+
+    /// The same login for a second attempt; a saved password is loaded again
+    /// since `Shell::start` dropped its copy.
+    fn for_retry(self, target: &str) -> Login {
+        match self.from_keychain {
+            true => Login::resolve(target, None, self.remember),
+            false => self,
         }
     }
 
@@ -200,9 +223,14 @@ impl Shell {
         }
     }
 
-    fn connect(&mut self, event_loop: &ActiveEventLoop, args: Args, login: Login) {
+    fn connect(&mut self, event_loop: &ActiveEventLoop, mut args: Args, login: Login) {
         let target = args.label();
-        match self.start(event_loop, &args, login) {
+        let prefs = self.prefs();
+        if args.detects_remote_os() {
+            args.remote_os = prefs.remote_os(&target);
+        }
+        tracing::info!(target, remote_os = args.remote_os.name(), "connecting");
+        match self.start(event_loop, args, login, prefs.swap_modifiers(&target)) {
             Ok(active) => {
                 self.active = Some(active);
                 if let Some(home) = &mut self.home {
@@ -223,7 +251,7 @@ impl Shell {
         }
     }
 
-    fn start(&mut self, event_loop: &ActiveEventLoop, args: &Args, mut login: Login) -> Result<Active> {
+    fn start(&mut self, event_loop: &ActiveEventLoop, args: Args, mut login: Login, swap_modifiers: bool) -> Result<Active> {
         self.next_id += 1;
         let id = self.next_id;
         let send = self.sender();
@@ -237,9 +265,10 @@ impl Shell {
         if login.from_keychain {
             login.password = None;
         }
-        let session = start_session(args, askpass.as_ref(), slot.clone(), sink)?;
-        let stderr = session.stderr_tail();
-        let view = match SessionView::open(event_loop, args.label(), args.quality, args.fps, slot) {
+        let session = start_session(&args, askpass.as_ref(), slot.clone(), sink)?;
+        let process = session.process();
+        let options = ViewOptions { label: args.label(), quality: args.quality, fps: args.fps, swap_modifiers };
+        let view = match SessionView::open(event_loop, options, slot) {
             Ok(view) => view,
             Err(e) => {
                 session.stop();
@@ -247,27 +276,38 @@ impl Shell {
             }
         };
         tracing::info!(id, target = args.label(), "session started");
-        Ok(Active { id, target: args.label(), view: Some(view), session: Some(session), stderr, close_at: None, askpass, login })
+        let target = args.label();
+        Ok(Active { id, target, args, view: Some(view), session: Some(session), process, close_at: None, askpass, login })
     }
 
     /// Ends the current session: right away in command line mode (exiting),
     /// in the background in home mode.
     fn finish(&mut self, event_loop: &ActiveEventLoop) {
         if !self.home_mode {
-            self.cli_result = self.stop_active().map(Ok);
-            event_loop.exit();
-            return;
+            return self.finish_cli(event_loop);
         }
         let Some(active) = &mut self.active else { return };
         active.view = None;
         let Some(session) = active.session.take() else { return };
-        let (id, stderr, send) = (active.id, active.stderr.clone(), self.sender());
+        let (id, process, send) = (active.id, active.process.clone(), self.sender());
         std::thread::spawn(move || {
             let reason = session.stop();
-            send(UiEvent::Stopped { id, outcome: Outcome { reason, stderr: stderr.lines() } });
+            send(UiEvent::Stopped { id, outcome: Outcome::of(reason, &process) });
         });
         self.with_home(|ui| ui.conn = ConnState::Disconnecting);
         self.sync_menu();
+    }
+
+    /// Command line mode: stops the session and exits, unless it is to be
+    /// retried with the Windows command.
+    fn finish_cli(&mut self, event_loop: &ActiveEventLoop) {
+        let args = self.active.as_ref().map(|a| a.args.clone());
+        let outcome = self.stop_active();
+        if let Some(retry) = args.zip(outcome.as_ref()).and_then(|(args, outcome)| windows_retry(&args, outcome)) {
+            return self.connect(event_loop, retry, Login::default());
+        }
+        self.cli_result = outcome.map(Ok);
+        event_loop.exit();
     }
 
     /// Stops the session synchronously; `None` if there was none.
@@ -275,7 +315,7 @@ impl Shell {
         let mut active = self.active.take()?;
         active.view = None;
         let reason = active.session.take()?.stop();
-        Some(Outcome { reason, stderr: active.stderr.lines() })
+        Some(Outcome::of(reason, &active.process))
     }
 
     /// Stops whatever is still running after the event loop returned.
@@ -290,17 +330,26 @@ impl Shell {
     fn on_session_event(&mut self, event_loop: &ActiveEventLoop, id: u64, event: Event) {
         let home_mode = self.home_mode;
         let Some(active) = self.active.as_mut().filter(|a| a.id == id) else { return };
-        let connected = matches!(event, Event::Connected(_));
+        let host_os = match &event {
+            Event::Connected(c) => Some(c.host_os),
+            _ => None,
+        };
         let ended = matches!(event, Event::Ended(_));
+        // A failed first try may be retried at once; waiting would only delay it.
+        let may_retry = matches!(&event, Event::Ended(EndReason::HandshakeFailed(_))) && active.args.detects_remote_os();
         if let Some(view) = &mut active.view {
             view.session_event(event);
         }
         if ended && !home_mode && active.close_at.is_none() {
-            active.close_at = Some(Instant::now() + EXIT_DELAY);
+            active.close_at = Some(Instant::now() + if may_retry { Duration::ZERO } else { EXIT_DELAY });
         }
         let target = active.target.clone();
-        if connected {
+        if let Some(host_os) = host_os {
             active.login.on_accepted(&target);
+            let remember = active.args.command.is_none();
+            if let Some(os) = RemoteOs::from_host(host_os).filter(|_| remember) {
+                self.remember_remote_os(&target, os);
+            }
             self.with_home(|ui| ui.conn = ConnState::Connected(target));
         }
         if ended && home_mode {
@@ -308,9 +357,13 @@ impl Shell {
         }
     }
 
-    fn on_stopped(&mut self, id: u64, outcome: Outcome) {
+    fn on_stopped(&mut self, event_loop: &ActiveEventLoop, id: u64, outcome: Outcome) {
         let Some(active) = self.active.take_if(|a| a.id == id) else { return };
-        tracing::info!(id, reason = %outcome.reason, "session stopped");
+        tracing::info!(id, reason = %outcome.reason, exit_code = ?outcome.exit_code, "session stopped");
+        if let Some(retry) = windows_retry(&active.args, &outcome) {
+            let login = active.login.for_retry(&active.target);
+            return self.connect(event_loop, retry, login);
+        }
         let asked = active.askpass.as_ref().map(Responder::outcome).unwrap_or_default();
         if asked.password_rejected && active.login.from_keychain {
             keychain::forget(&active.target);
@@ -318,7 +371,8 @@ impl Shell {
         let note = match &outcome.reason {
             reason if reason.is_clean() => Note::info(format!("已断开与 {} 的连接。", active.target)),
             _ => login_failure_note(&active.target, asked).unwrap_or_else(|| {
-                Note::error(failure_summary(&active.target, &outcome)).with_detail(failure_message(&active.target, &outcome))
+                let (target, os) = (&active.target, active.args.remote_os);
+                Note::error(failure_summary(target, &outcome, os)).with_detail(failure_message(target, &outcome, os))
             }),
         };
         let wants_password = asked.password_needed || asked.password_rejected;
@@ -335,8 +389,34 @@ impl Shell {
 
     fn show_home(&self) {
         if let Some(home) = &self.home {
-            home.window.window().set_visible(true);
-            home.window.window().focus_window();
+            let window = home.window.window();
+            window.set_visible(true);
+            if cfg!(windows) {
+                window.set_minimized(false);
+            }
+            window.focus_window();
+        }
+    }
+
+    /// The saved settings: the home window's copy, or in command line mode the file.
+    fn prefs(&self) -> Prefs {
+        self.home.as_ref().map_or_else(Prefs::load, |h| h.ui.prefs.clone())
+    }
+
+    /// Records the system `target` reported, saving the settings only when it changed.
+    fn remember_remote_os(&mut self, target: &str, os: RemoteOs) {
+        let mut prefs = self.prefs();
+        if !prefs.set_remote_os(target, os) {
+            return;
+        }
+        tracing::info!(target, remote_os = os.name(), "remote system recorded");
+        match &mut self.home {
+            Some(home) => {
+                home.ui.prefs = prefs;
+                home.ui.prefs.save();
+                home.window.window().request_redraw();
+            }
+            None => prefs.save(),
         }
     }
 
@@ -346,7 +426,7 @@ impl Shell {
             MenuAction::Quality(q) => (q, self.current_settings().1),
             MenuAction::Fps(f) => (self.current_settings().0, f),
         };
-        if let Some(view) = self.active.as_mut().and_then(|a| a.view.as_mut()) {
+        if let Some(view) = self.view_mut() {
             view.set_video(quality, fps);
         } else {
             self.with_home(|ui| {
@@ -357,6 +437,10 @@ impl Shell {
         }
         // A click toggles the item itself; show what is actually in effect.
         self.sync_menu();
+    }
+
+    fn view_mut(&mut self) -> Option<&mut SessionView> {
+        self.active.as_mut().and_then(|a| a.view.as_mut())
     }
 
     fn current_settings(&self) -> (sshr_proto::Quality, u32) {
@@ -409,7 +493,7 @@ impl Shell {
         match action {
             HomeAction::Connect { target, password, remember } => {
                 let Some(home) = &self.home else { return };
-                let args = Args::for_target(&target, home.ui.prefs.quality, home.ui.prefs.fps);
+                let args = Args::for_target(&target, home.ui.prefs.quality, home.ui.prefs.fps, RemoteOs::Auto);
                 let login = Login::resolve(&target, password, remember);
                 self.connect(event_loop, args, login);
             }
@@ -421,7 +505,19 @@ impl Shell {
             }),
             HomeAction::DefaultsChanged => {
                 self.with_home(|ui| ui.prefs.save());
+                let defaults = self.home.as_ref().map(|h| (h.ui.prefs.quality, h.ui.prefs.fps));
+                if let (Some((quality, fps)), Some(view)) = (defaults, self.view_mut()) {
+                    view.set_video(quality, fps);
+                }
                 self.sync_menu();
+            }
+            HomeAction::SwapChanged { target, swap } => {
+                self.with_home(|ui| ui.prefs.save());
+                if let Some(active) = self.active.as_mut().filter(|a| a.target == target) {
+                    if let Some(view) = &mut active.view {
+                        view.set_swap_modifiers(swap);
+                    }
+                }
             }
             HomeAction::Host(op) => self.host_op(op),
             HomeAction::OpenSettings(pane) => host_service::open_settings(pane),
@@ -430,6 +526,10 @@ impl Shell {
 
     fn on_home_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         match &event {
+            WindowEvent::CloseRequested if cfg!(windows) => {
+                tracing::info!("home window closed, quitting");
+                return event_loop.exit();
+            }
             WindowEvent::CloseRequested => {
                 if let Some(home) = &self.home {
                     home.window.window().set_visible(false);
@@ -494,7 +594,7 @@ impl ApplicationHandler<UiEvent> for Shell {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UiEvent) {
         match event {
             UiEvent::Session { id, event } => self.on_session_event(event_loop, id, event),
-            UiEvent::Stopped { id, outcome } => self.on_stopped(id, outcome),
+            UiEvent::Stopped { id, outcome } => self.on_stopped(event_loop, id, outcome),
             UiEvent::Menu(action) => self.on_menu(event_loop, action),
             UiEvent::Host(reply) => self.on_host_reply(reply),
             UiEvent::Reopen => self.show_home(),
@@ -526,6 +626,16 @@ impl ApplicationHandler<UiEvent> for Shell {
         }
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
+}
+
+/// The same connection with the Windows command, when the first try with
+/// the macOS command reached a Windows shell that has no such command.
+fn windows_retry(args: &Args, outcome: &Outcome) -> Option<Args> {
+    if !args.detects_remote_os() || !outcome.windows_command_missing() {
+        return None;
+    }
+    tracing::info!(target = args.label(), exit_code = ?outcome.exit_code, "remote shell is cmd or PowerShell, retrying with the Windows command");
+    Some(Args { remote_os: RemoteOs::Windows, ..args.clone() })
 }
 
 /// Explains a failure caused by the login itself rather than the network.

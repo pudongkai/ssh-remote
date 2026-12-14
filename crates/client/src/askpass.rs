@@ -94,18 +94,36 @@ impl Responder {
     }
 
     /// Environment that makes ssh ask this responder instead of a terminal.
+    /// OpenSSH before 8.4 ignores `SSH_ASKPASS_REQUIRE` and uses askpass only
+    /// without a terminal and with `DISPLAY` set, so Windows, whose system
+    /// ssh may be that old, also gets a `DISPLAY`.
     pub fn env(&self) -> Vec<(String, OsString)> {
-        let exe = std::env::current_exe().map(OsString::from).unwrap_or_else(|_| "sshr".into());
-        vec![
-            ("SSH_ASKPASS".into(), exe),
+        let mut env = vec![
+            ("SSH_ASKPASS".into(), helper_exe()),
             ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
             (SOCKET_ENV.into(), self.endpoint.as_os_str().to_owned()),
-        ]
+        ];
+        if cfg!(windows) {
+            env.push(("DISPLAY".into(), "sshr".into()));
+        }
+        env
     }
 
     pub fn outcome(&self) -> AskOutcome {
         lock(&self.state).outcome
     }
+}
+
+/// The executable ssh runs as the askpass helper: this one, except that on
+/// Windows the GUI `SSHRemote.exe` hands over to the console `sshr.exe` next
+/// to it, the one meant for printing replies to ssh.
+fn helper_exe() -> OsString {
+    let Ok(exe) = std::env::current_exe() else { return "sshr".into() };
+    let console = exe.with_file_name("sshr.exe");
+    if cfg!(windows) && console.is_file() {
+        return console.into_os_string();
+    }
+    exe.into_os_string()
 }
 
 impl Drop for Responder {

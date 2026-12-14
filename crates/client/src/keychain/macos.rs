@@ -1,9 +1,8 @@
-//! SSH passwords the user chose to remember, kept in the login keychain as
-//! generic passwords with the ssh target as the account name.
+//! Generic passwords in the login keychain, with the ssh target as the account name.
 
 use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
 
-const SERVICE: &str = "SSH Remote (ssh password)";
+use super::SERVICE;
 
 /// The saved password for `target`, if any.
 pub fn load(target: &str) -> Option<String> {

@@ -1,12 +1,17 @@
 //! Command line options and the transport command they produce.
 
-use clap::Parser;
-use sshr_proto::Quality;
+use std::ffi::OsStr;
+use std::path::Path;
+
+use clap::{Parser, ValueEnum};
+use sshr_proto::{Os, Quality};
+
+use crate::remote::TransportCommand;
 
 /// First argument that switches `sshr` to the host side (`sshr host serve` ...).
 pub const HOST_COMMAND: &str = "host";
 
-/// Where the app is looked for on the remote machine, in order.
+/// Where the app is looked for on a remote Mac, in order.
 const HOST_EXE_CANDIDATES: [&str; 2] = [
     "/Applications/SSHRemote.app/Contents/MacOS/sshr",
     "$HOME/Applications/SSHRemote.app/Contents/MacOS/sshr",
@@ -16,12 +21,59 @@ const HOST_EXE_CANDIDATES: [&str; 2] = [
 /// (the shell's "command not found").
 const HOST_MISSING_STATUS: u8 = 127;
 
+/// The host executable on a remote Windows machine, relative to the user's
+/// home directory, where Win32-OpenSSH runs remote commands. Without spaces
+/// or variables, cmd and PowerShell both run it as written.
+const WINDOWS_HOST_EXE: &str = r".\AppData\Local\Programs\SSHRemote\sshr.exe";
+
+/// Install location on Windows, as told to the user.
+pub const WINDOWS_INSTALL_DIR: &str = r"%LOCALAPPDATA%\Programs\SSHRemote";
+
+/// cmd.exe's exit code for an unknown command.
+const CMD_NOT_FOUND: i32 = 9009;
+
+/// PowerShell's error id for an unknown command; unlike the message it is never translated.
+const POWERSHELL_NOT_FOUND: &str = "CommandNotFoundException";
+
+/// System of the remote machine, which decides the remote command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RemoteOs {
+    /// The remembered system; for a new host macOS first, then Windows when
+    /// the remote shell cannot find the macOS command.
+    Auto,
+    Macos,
+    Windows,
+}
+
+impl RemoteOs {
+    /// The system a host reported in its handshake, when it is one we can start.
+    pub fn from_host(os: Os) -> Option<RemoteOs> {
+        match os {
+            Os::MacOs => Some(RemoteOs::Macos),
+            Os::Windows => Some(RemoteOs::Windows),
+            Os::Other => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RemoteOs::Auto => "auto",
+            RemoteOs::Macos => "macos",
+            RemoteOs::Windows => "windows",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<RemoteOs> {
+        RemoteOs::from_str(s, true).ok()
+    }
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "sshr",
     version,
-    about = "Remote desktop for macOS over ssh",
-    after_help = "Host side (the Mac being controlled): sshr host --help"
+    about = "Remote desktop for macOS and Windows over ssh",
+    after_help = "Host side (the computer being controlled): sshr host --help"
 )]
 pub struct Args {
     /// ssh destination, e.g. user@host or a Host alias from ~/.ssh/config.
@@ -33,25 +85,38 @@ pub struct Args {
     pub display: u32,
 
     /// Video quality: standard (up to 1920 px wide), high (up to 2560) or
-    /// original (native resolution). The 设置 menu changes it while connected.
+    /// original (native resolution). The home window (and on macOS the 设置
+    /// menu) changes it while connected.
     #[arg(long, default_value = "high", value_parser = parse_quality)]
     pub quality: Quality,
 
-    /// Frame rate (the host allows at most 60). The 设置 menu changes it while connected.
+    /// Frame rate (the host allows at most 60).
     #[arg(long, default_value_t = 30)]
     pub fps: u32,
 
+    /// System of the remote machine. auto uses the one remembered from an
+    /// earlier connection, else tries macOS and then Windows.
+    #[arg(long, value_enum, default_value_t = RemoteOs::Auto)]
+    pub remote_os: RemoteOs,
+
     /// Remote command, run with `bridge` appended, e.g. "~/bin/sshr host" or
     /// a standalone sshr-host [default: `sshr host` from SSHRemote.app in
-    /// /Applications, then ~/Applications].
+    /// /Applications, then ~/Applications; on Windows
+    /// .\AppData\Local\Programs\SSHRemote\sshr.exe host].
     #[arg(long)]
     pub remote_cmd: Option<String>,
+
+    /// ssh executable [default: ssh; on Windows the system's
+    /// %SystemRoot%\System32\OpenSSH\ssh.exe, else ssh.exe from PATH].
+    #[arg(long, value_name = "PATH")]
+    pub ssh_program: Option<String>,
 
     /// Extra ssh option, passed as `-o <opt>`. Repeatable.
     #[arg(long = "ssh-option", value_name = "OPT")]
     pub ssh_options: Vec<String>,
 
-    /// Run this shell command instead of ssh; its stdio carries the protocol.
+    /// Run this shell command (sh, or cmd on Windows) instead of ssh; its
+    /// stdio carries the protocol.
     #[arg(long)]
     pub command: Option<String>,
 
@@ -66,13 +131,15 @@ pub struct Args {
 
 impl Args {
     /// Connection to `target` over ssh with otherwise default options.
-    pub fn for_target(target: &str, quality: Quality, fps: u32) -> Args {
+    pub fn for_target(target: &str, quality: Quality, fps: u32, remote_os: RemoteOs) -> Args {
         Args {
             target: Some(target.to_string()),
             display: 0,
             quality,
             fps,
+            remote_os,
             remote_cmd: None,
+            ssh_program: None,
             ssh_options: Vec::new(),
             command: None,
             headless: false,
@@ -80,12 +147,12 @@ impl Args {
         }
     }
 
-    /// Program and arguments of the process that carries the protocol on its stdio.
+    /// The process that carries the protocol on its stdio.
     /// `batch_mode` makes ssh fail instead of prompting for a password or host
     /// key, for when there is no terminal to answer on.
-    pub fn transport_command(&self, batch_mode: bool) -> (String, Vec<String>) {
+    pub fn transport_command(&self, batch_mode: bool) -> TransportCommand {
         if let Some(cmd) = &self.command {
-            return ("sh".into(), vec!["-c".into(), cmd.clone()]);
+            return local_shell_command(cmd, Os::current());
         }
         let mut args: Vec<String> = vec!["-T".into(), "-o".into(), "Compression=no".into()];
         if batch_mode {
@@ -98,9 +165,23 @@ impl Args {
         args.push(self.target.clone().unwrap_or_default());
         match &self.remote_cmd {
             Some(cmd) => args.extend([cmd.clone(), "bridge".into()]),
-            None => args.push(default_remote_command()),
+            None => args.push(remote_command(self.remote_os)),
         }
-        ("ssh".into(), args)
+        TransportCommand::new(self.ssh_program(), args)
+    }
+
+    /// Whether the remote system is still to be found out by trying: the
+    /// default remote command over ssh, with no system known.
+    pub fn detects_remote_os(&self) -> bool {
+        self.remote_os == RemoteOs::Auto && self.remote_cmd.is_none() && self.command.is_none() && self.target.is_some()
+    }
+
+    fn ssh_program(&self) -> String {
+        match &self.ssh_program {
+            Some(program) => program.clone(),
+            None if cfg!(windows) => windows_ssh_program(std::env::var_os("SystemRoot").as_deref(), Path::is_file),
+            None => "ssh".into(),
+        }
     }
 
     /// Short name of the remote end for the window title and logs.
@@ -129,6 +210,46 @@ pub fn parse_quality(s: &str) -> Result<Quality, String> {
     })
 }
 
+/// The remote command line for ssh when no `--remote-cmd` is given.
+/// macOS (and an unknown system) gets a script that ssh hands to the remote
+/// login shell, which may be fish or zsh, so it runs under an explicit
+/// `/bin/sh`.
+pub fn remote_command(os: RemoteOs) -> String {
+    match os {
+        RemoteOs::Windows => format!("{WINDOWS_HOST_EXE} {HOST_COMMAND} bridge"),
+        RemoteOs::Auto | RemoteOs::Macos => format!("/bin/sh -c {}", sh_single_quote(&host_bridge_script())),
+    }
+}
+
+/// Whether a failed run means the remote shell is cmd or PowerShell and did
+/// not find the command: cmd exits with 9009, which a POSIX ssh reports as
+/// its low byte (49), and PowerShell names `CommandNotFoundException`.
+/// Error messages are not compared: Windows translates them, and cmd's
+/// arrive in the console code page rather than UTF-8.
+pub fn windows_command_not_found(exit_code: Option<i32>, stderr: &[String]) -> bool {
+    let code_matches = exit_code.is_some_and(|c| c == CMD_NOT_FOUND || c == CMD_NOT_FOUND & 0xFF);
+    code_matches || stderr.iter().any(|line| line.contains(POWERSHELL_NOT_FOUND))
+}
+
+/// `--command` runs under the local shell: `sh -c`, or on Windows `cmd /S /C "<command>"`,
+/// where `/S` makes cmd strip exactly the added outer quotes.
+fn local_shell_command(cmd: &str, os: Os) -> TransportCommand {
+    match os {
+        Os::Windows => TransportCommand { raw_arg: Some(format!("/S /C \"{cmd}\"")), ..TransportCommand::new("cmd", Vec::new()) },
+        _ => TransportCommand::new("sh", vec!["-c".into(), cmd.into()]),
+    }
+}
+
+/// The system's own OpenSSH client when installed; other copies earlier in
+/// PATH (such as Git for Windows') use different configuration locations.
+fn windows_ssh_program(system_root: Option<&OsStr>, exists: impl Fn(&Path) -> bool) -> String {
+    let system = system_root.map(|root| Path::new(root).join("System32").join("OpenSSH").join("ssh.exe"));
+    match system {
+        Some(path) if exists(&path) => path.to_string_lossy().into_owned(),
+        _ => "ssh.exe".into(),
+    }
+}
+
 /// POSIX sh script that runs `bridge` from the first installed host app, or
 /// explains on stderr that the host app is missing. It contains no
 /// backslashes or single quotes, so it survives quoting by any login shell.
@@ -140,12 +261,6 @@ pub fn host_bridge_script() -> String {
          请先在被控端把 SSHRemote.app 拖进“应用程序”，打开后在主界面点“启用被控”。\" >&2; exit {HOST_MISSING_STATUS}",
         candidates.join(" ")
     )
-}
-
-/// The remote command line for ssh. ssh hands it to the remote login shell,
-/// which may be fish or zsh, so the script runs under an explicit `/bin/sh`.
-fn default_remote_command() -> String {
-    format!("/bin/sh -c {}", sh_single_quote(&host_bridge_script()))
 }
 
 /// Quotes `s` as one shell word: `'...'`, with each `'` written as `'\''`.
@@ -164,11 +279,12 @@ mod tests {
     #[test]
     fn default_ssh_command() {
         let a = parse(&["me@box", "--ssh-option", "Port=2222", "--ssh-option", "User=x"]).unwrap();
-        let (prog, args) = a.transport_command(false);
-        assert_eq!(prog, "ssh");
-        let remote = default_remote_command();
-        assert_eq!(args, ["-T", "-o", "Compression=no", "-o", "Port=2222", "-o", "User=x", "me@box", remote.as_str()]);
-        assert_eq!((a.display, a.quality, a.fps), (0, Quality::High, 30));
+        let command = a.transport_command(false);
+        assert_eq!(command.program, if cfg!(windows) { "ssh.exe" } else { "ssh" });
+        let remote = remote_command(RemoteOs::Auto);
+        assert_eq!(command.args, ["-T", "-o", "Compression=no", "-o", "Port=2222", "-o", "User=x", "me@box", remote.as_str()]);
+        assert_eq!((a.display, a.quality, a.fps, a.remote_os), (0, Quality::High, 30, RemoteOs::Auto));
+        assert!(a.detects_remote_os());
     }
 
     #[test]
@@ -181,15 +297,78 @@ mod tests {
     #[test]
     fn batch_mode_and_explicit_remote_cmd() {
         let a = parse(&["me@box", "--remote-cmd", "~/bin/sshr-host"]).unwrap();
-        let (_, args) = a.transport_command(true);
+        let args = a.transport_command(true).args;
         assert_eq!(args, ["-T", "-o", "Compression=no", "-o", "BatchMode=yes", "me@box", "~/bin/sshr-host", "bridge"]);
+        assert!(!a.detects_remote_os());
+    }
+
+    #[test]
+    fn remote_os_and_ssh_program_options() {
+        let a = parse(&["box", "--remote-os", "windows", "--ssh-program", "/opt/ssh"]).unwrap();
+        let command = a.transport_command(false);
+        assert_eq!(command.program, "/opt/ssh");
+        assert_eq!(command.args.last().unwrap(), r".\AppData\Local\Programs\SSHRemote\sshr.exe host bridge");
+        assert!(!a.detects_remote_os());
+        assert_eq!(parse(&["box", "--remote-os", "macos"]).unwrap().remote_os, RemoteOs::Macos);
+        assert!(parse(&["box", "--remote-os", "linux"]).is_err());
+        assert_eq!(RemoteOs::parse("Windows"), Some(RemoteOs::Windows));
+        assert_eq!(RemoteOs::parse(RemoteOs::Macos.name()), Some(RemoteOs::Macos));
+    }
+
+    /// The macOS command is byte for byte the one earlier versions sent.
+    #[test]
+    fn mac_remote_command_is_unchanged() {
+        let expected = "/bin/sh -c 'for p in \"/Applications/SSHRemote.app/Contents/MacOS/sshr\" \
+             \"$HOME/Applications/SSHRemote.app/Contents/MacOS/sshr\"; do if [ -x \"$p\" ]; then exec \"$p\" host bridge; fi; done; \
+             echo \"sshr: 被控端未安装 SSHRemote.app（/Applications 和 ~/Applications 下都没有找到），\
+             请先在被控端把 SSHRemote.app 拖进“应用程序”，打开后在主界面点“启用被控”。\" >&2; exit 127'";
+        assert_eq!(remote_command(RemoteOs::Macos), expected);
+        assert_eq!(remote_command(RemoteOs::Auto), expected);
+    }
+
+    #[test]
+    fn detects_windows_shells_without_false_alarms() {
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(windows_command_not_found(Some(9009), &[]));
+        assert!(windows_command_not_found(Some(49), &lines(&["'/bin/sh' \u{fffd}\u{fffd}"])));
+        let ps = lines(&["    + FullyQualifiedErrorId : CommandNotFoundException", ""]);
+        assert!(windows_command_not_found(Some(1), &ps));
+        let normal = [
+            (Some(255), lines(&["ssh: connect to host box port 22: Connection refused"])),
+            (Some(255), lines(&["me@box: Permission denied (publickey,password)."])),
+            (Some(127), lines(&["sshr: 被控端未安装 SSHRemote.app"])),
+            (Some(1), lines(&["Error: protocol version mismatch"])),
+            (Some(0), Vec::new()),
+            (None, Vec::new()),
+        ];
+        for (code, stderr) in normal {
+            assert!(!windows_command_not_found(code, &stderr), "{code:?} {stderr:?}");
+        }
+    }
+
+    #[test]
+    fn windows_ssh_prefers_the_system_openssh() {
+        let root = OsStr::new("C:/Windows");
+        let system = Path::new("C:/Windows").join("System32").join("OpenSSH").join("ssh.exe");
+        assert_eq!(windows_ssh_program(Some(root), |p| p == system), system.to_string_lossy());
+        assert_eq!(windows_ssh_program(Some(root), |_| false), "ssh.exe");
+        assert_eq!(windows_ssh_program(None, |_| true), "ssh.exe");
+    }
+
+    #[test]
+    fn local_command_uses_cmd_on_windows() {
+        let win = local_shell_command(r#""C:\x y\sshr.exe" host serve"#, Os::Windows);
+        assert_eq!((win.program.as_str(), win.args.len()), ("cmd", 0));
+        assert_eq!(win.raw_arg.as_deref(), Some(r#"/S /C ""C:\x y\sshr.exe" host serve""#));
+        let mac = local_shell_command("echo hi", Os::MacOs);
+        assert_eq!(mac, TransportCommand::new("sh", vec!["-c".into(), "echo hi".into()]));
     }
 
     #[test]
     fn default_remote_command_is_one_sh_word() {
         let script = host_bridge_script();
         assert!(!script.contains('\'') && !script.contains('\\'), "{script}");
-        assert_eq!(default_remote_command(), format!("/bin/sh -c '{script}'"));
+        assert_eq!(remote_command(RemoteOs::Macos), format!("/bin/sh -c '{script}'"));
         for candidate in HOST_EXE_CANDIDATES {
             assert!(script.contains(&format!("\"{candidate}\"")), "{script}");
         }
@@ -223,7 +402,8 @@ mod tests {
     #[test]
     fn command_replaces_ssh() {
         let a = parse(&["--command", "host serve --stdio", "--headless", "--frames", "5"]).unwrap();
-        assert_eq!(a.transport_command(true), ("sh".into(), vec!["-c".into(), "host serve --stdio".into()]));
+        assert_eq!(a.transport_command(true), local_shell_command("host serve --stdio", Os::current()));
+        assert!(!a.detects_remote_os());
         assert!(a.headless);
         assert_eq!(a.frames, Some(5));
     }

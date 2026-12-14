@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,35 @@ use anyhow::{Context, Result};
 const STDERR_TAIL_LINES: usize = 10;
 /// Longer lines are cut to this many characters in the tail.
 const STDERR_TAIL_LINE_CHARS: usize = 300;
+
+/// The process to start: `program` with `args`, then on Windows `raw_arg`
+/// appended to the command line as is (for `cmd`, whose quoting rules differ
+/// from the ones `Command` applies to ordinary arguments).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub raw_arg: Option<String>,
+}
+
+impl TransportCommand {
+    pub fn new(program: impl Into<String>, args: Vec<String>) -> TransportCommand {
+        TransportCommand { program: program.into(), args, raw_arg: None }
+    }
+
+    fn build(&self) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args);
+        #[cfg(windows)]
+        if let Some(raw) = &self.raw_arg {
+            use std::os::windows::process::CommandExt;
+            cmd.raw_arg(raw);
+        }
+        #[cfg(not(windows))]
+        debug_assert!(self.raw_arg.is_none(), "raw arguments are only used on Windows");
+        cmd
+    }
+}
 
 /// Shared handle so the UI thread can kill a session that is stuck in a blocking read.
 #[derive(Clone)]
@@ -49,12 +78,12 @@ pub struct RemoteIo {
 }
 
 impl RemoteProcess {
-    /// Starts `program` with extra environment variables `env`.
-    pub fn spawn(program: &str, args: &[String], env: &[(String, OsString)]) -> Result<(RemoteProcess, RemoteIo)> {
-        tracing::info!(program, ?args, "starting transport process");
-        let mut cmd = Command::new(program);
+    /// Starts `command` with extra environment variables `env`.
+    pub fn spawn(command: &TransportCommand, env: &[(String, OsString)]) -> Result<(RemoteProcess, RemoteIo)> {
+        let program = &command.program;
+        tracing::info!(program, args = ?command.args, raw = ?command.raw_arg, "starting transport process");
+        let mut cmd = command.build();
         let mut child = sshr_proto::process::configure_background(&mut cmd)
-            .args(args)
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -76,6 +105,11 @@ impl RemoteProcess {
 
     fn lock(&self) -> MutexGuard<'_, Child> {
         self.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Exit code once the process has been reaped (`finish`), else `None`.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.lock().try_wait().ok().flatten().and_then(|status| status.code())
     }
 
     pub fn kill(&self) {
@@ -107,6 +141,22 @@ impl RemoteProcess {
         self.kill();
         let _ = self.lock().wait();
     }
+}
+
+/// Logs the ssh client's version (`ssh -V`) once per process: which
+/// askpass variables it honours depends on it.
+pub fn log_ssh_version(program: &str) {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let mut cmd = Command::new(program);
+        match sshr_proto::process::configure_background(&mut cmd).arg("-V").stdin(Stdio::null()).output() {
+            Ok(out) => {
+                let version = String::from_utf8_lossy(&out.stderr);
+                tracing::info!(program, version = version.trim(), "ssh client version");
+            }
+            Err(e) => tracing::warn!(program, error = %e, "cannot run ssh -V"),
+        }
+    });
 }
 
 /// Copies the child's stderr (ssh errors, host logs) unchanged to our stderr,
@@ -148,10 +198,11 @@ mod tests {
 
     #[test]
     fn collects_stderr_of_the_process() {
-        let args = ["-c".to_string(), "echo one >&2; echo two >&2".to_string()];
-        let (process, io) = RemoteProcess::spawn("sh", &args, &[]).unwrap();
+        let args = vec!["-c".to_string(), "echo one >&2; echo two >&2; exit 3".to_string()];
+        let (process, io) = RemoteProcess::spawn(&TransportCommand::new("sh", args), &[]).unwrap();
         process.finish(Duration::from_secs(5));
         io.stderr_pump.join().unwrap();
         assert_eq!(process.stderr_tail().lines(), ["one", "two"]);
+        assert_eq!(process.exit_code(), Some(3));
     }
 }

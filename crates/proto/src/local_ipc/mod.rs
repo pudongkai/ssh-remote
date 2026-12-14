@@ -20,7 +20,7 @@ use std::io;
 #[cfg(unix)]
 pub use unix::{host_endpoint, Canceller, LocalListener, LocalStream};
 #[cfg(windows)]
-pub use windows::{host_endpoint, Canceller, LocalListener, LocalStream};
+pub use windows::{current_user_sid, host_endpoint, Canceller, LocalListener, LocalStream};
 
 /// Where a listener can be reached: a socket path on Unix, a pipe name
 /// (`\\.\pipe\...`) on Windows.

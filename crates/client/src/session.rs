@@ -16,7 +16,7 @@ use sshr_proto::{
 };
 
 use crate::decode::{spawn_decoder, FrameSlot, KeyframeGate};
-use crate::remote::{RemoteIo, RemoteProcess, StderrTail};
+use crate::remote::{RemoteIo, RemoteProcess, TransportCommand};
 
 /// Upper bound on the loop's sleep, so idle checks and pings stay timely.
 pub const TICK: Duration = Duration::from_millis(100);
@@ -102,14 +102,14 @@ pub struct Session {
 impl Session {
     /// Spawns the transport process and the session thread.
     pub fn start(
-        command: (String, Vec<String>),
+        command: TransportCommand,
         env: &[(String, std::ffi::OsString)],
         hello: Hello,
         slot: Arc<FrameSlot>,
         clipboard: Box<dyn ClipboardSync>,
         sink: EventSink,
     ) -> Result<Session> {
-        let (process, io) = RemoteProcess::spawn(&command.0, &command.1, env)?;
+        let (process, io) = RemoteProcess::spawn(&command, env)?;
         let (stop, stop_rx) = bounded(1);
         let (done_tx, done) = bounded(1);
         let connected = Arc::new(AtomicBool::new(false));
@@ -132,9 +132,9 @@ impl Session {
         Ok(Session { stop, done, thread, process, connected })
     }
 
-    /// Last stderr lines of the transport process; complete once `stop` returns.
-    pub fn stderr_tail(&self) -> StderrTail {
-        self.process.stderr_tail()
+    /// The transport process, whose stderr tail and exit code are complete once `stop` returns.
+    pub fn process(&self) -> RemoteProcess {
+        self.process.clone()
     }
 
     /// Ends the session (sends `Bye`, closes stdin, reaps the process) and returns why it ended.
@@ -400,7 +400,7 @@ mod tests {
         let sink: EventSink = Arc::new(move |e| {
             let _ = tx.send(e);
         });
-        let command = (program.to_string(), args.iter().map(|a| a.to_string()).collect());
+        let command = TransportCommand::new(program, args.iter().map(|a| a.to_string()).collect());
         let session = Session::start(command, &[], Hello::new(0, sshr_proto::Quality::default(), 0), Arc::default(), Box::new(NoClipboard), sink).unwrap();
         (session, rx)
     }

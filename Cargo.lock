@@ -2649,6 +2649,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "wgpu",
+ "windows",
  "winit",
 ]
 

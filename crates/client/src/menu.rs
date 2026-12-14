@@ -1,4 +1,7 @@
 //! Menu bar "设置" menu: video quality and frame rate, applied while connected.
+//! macOS only; elsewhere the home window changes them (a window menu bar on
+//! Windows would take the Alt key from the remote), so the item ids and
+//! actions go unused there.
 
 use sshr_proto::Quality;
 
@@ -7,8 +10,10 @@ use crate::cli::quality_name;
 /// Frame rates offered in the menu; `--fps` may still pick another one.
 pub const FPS_CHOICES: [u32; 3] = [15, 30, 60];
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const QUIT_ID: &str = "quit";
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     Quality(Quality),
@@ -25,14 +30,17 @@ pub fn quality_label(quality: Quality) -> &'static str {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn quality_id(quality: Quality) -> String {
     format!("quality.{}", quality_name(quality))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn fps_id(fps: u32) -> String {
     format!("fps.{fps}")
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// The action of the menu item with this id.
 pub fn action_for_id(id: &str) -> Option<MenuAction> {
     if id == QUIT_ID {

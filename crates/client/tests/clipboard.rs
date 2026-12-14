@@ -7,7 +7,7 @@ mod common;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use common::{host_binary, SSHR};
+use common::{host_binary, shell_word, SSHR};
 use sshr_clipboard::test_support::{noise_png, TestPasteboard};
 use sshr_clipboard::{ClipboardBackend, MacPasteboard, PASTEBOARD_ENV};
 use sshr_proto::test_support::{poll_until, KillOnDrop};
@@ -29,7 +29,7 @@ fn clipboard_syncs_both_ways() {
     let host = host_binary();
     let mut host_pb = TestPasteboard::new("client-it-host");
     let mut client_pb = TestPasteboard::new("client-it-client");
-    let command = format!("{PASTEBOARD_ENV}='{}' '{}' serve --stdio --fake-capture", host_pb.name, host.display());
+    let command = format!("{PASTEBOARD_ENV}='{}' {} serve --stdio --fake-capture", host_pb.name, shell_word(&host));
     let _client = KillOnDrop(
         Command::new(SSHR)
             .args(["--headless", "--frames", "1000000", "--command", &command])

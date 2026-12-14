@@ -1,4 +1,4 @@
-//! Backend of the home window's "本机被控" panel: whether this Mac can be
+//! Backend of the home window's "本机被控" panel: whether this computer can be
 //! controlled, and enabling or stopping the host service. Operations that
 //! wait on launchctl run on a background thread.
 
@@ -73,9 +73,10 @@ pub fn open_settings(pane: SettingsPane) {
 }
 
 /// Text for the result of enabling, given which permissions are still missing.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn enabled_message(missing: &[&str]) -> String {
     if missing.is_empty() {
-        return "被控服务已启动，可以从其他 Mac 连接本机。".into();
+        return "被控服务已启动，可以从其他电脑连接本机。".into();
     }
     format!(
         "服务已启动，但还缺少权限：{}。请在系统设置里打开 SSHRemote 的对应权限，然后点“重启被控服务”让权限生效。",
@@ -124,12 +125,15 @@ mod platform {
 
     pub fn disable() -> Result<String, String> {
         install::uninstall().map_err(|e| format!("停止被控服务失败：{e:#}"))?;
-        Ok("被控服务已停止，其他 Mac 不能再连接本机。".into())
+        Ok("被控服务已停止，其他电脑不能再连接本机。".into())
     }
 }
 
+/// Windows (and other systems) get host control in a later version.
 #[cfg(not(target_os = "macos"))]
 mod platform {
+    const NOT_YET: &str = "本机被控将在后续版本提供。";
+
     pub fn restart_if_outdated() -> Option<Result<String, String>> {
         None
     }
@@ -139,11 +143,11 @@ mod platform {
     }
 
     pub fn enable() -> Result<String, String> {
-        Err("只有 macOS 支持被控。".into())
+        Err(NOT_YET.into())
     }
 
     pub fn disable() -> Result<String, String> {
-        Err("只有 macOS 支持被控。".into())
+        Err(NOT_YET.into())
     }
 }
 
