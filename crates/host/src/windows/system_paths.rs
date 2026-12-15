@@ -64,6 +64,42 @@ pub fn system_service_installed() -> bool {
     }
 }
 
+/// Protected DACL of the system log directory: SYSTEM and Administrators
+/// have full control, Users may only read, so nobody else can create or
+/// replace log files in it.
+pub const LOG_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)";
+
+/// Creates `dir` (and its parents) unless it exists; `dir` itself gets the
+/// security descriptor `sddl`, so no inherited entry lets others in.
+#[cfg(windows)]
+pub fn create_protected_dir(dir: &Path, sddl: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use sshr_proto::local_ipc::SecurityDescriptor;
+    use sshr_proto::win_str::to_wide;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let descriptor = SecurityDescriptor::from_sddl(sddl).with_context(|| format!("invalid SDDL {sddl}"))?;
+    let attributes = descriptor.attributes();
+    let path = to_wide(dir);
+    // SAFETY: `path` is NUL-terminated; `attributes` points into `descriptor`, alive for the call.
+    match unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&attributes)) } {
+        Ok(()) => {
+            tracing::info!(dir = %dir.display(), "created protected directory");
+            Ok(())
+        }
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("create {}", dir.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

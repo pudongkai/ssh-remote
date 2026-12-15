@@ -299,7 +299,7 @@ fn open_pipe(name: &[u16], access: u32) -> io::Result<OwnedHandle> {
 pub struct LocalListener {
     endpoint: Endpoint,
     name: Vec<u16>,
-    security: PipeSecurity,
+    security: SecurityDescriptor,
     policy: PeerPolicy,
     waiting: OwnedHandle,
     /// Manual-reset event set by `Canceller::cancel`.
@@ -310,7 +310,7 @@ impl LocalListener {
     /// Creates the first instance of the pipe. Fails if the name exists,
     /// which for the host pipe means another `serve` is already running.
     pub fn bind(endpoint: &Endpoint) -> io::Result<LocalListener> {
-        let security = PipeSecurity::only(&TokenUserInfo::current()?.sid_string()?)?;
+        let security = SecurityDescriptor::only(&TokenUserInfo::current()?.sid_string()?)?;
         LocalListener::bind_with(endpoint, security, PeerPolicy::SameUser)
     }
 
@@ -318,10 +318,10 @@ impl LocalListener {
     /// which only a process running as LocalSystem can do. Accepts clients
     /// whose token has the Administrators group enabled.
     pub fn bind_system(endpoint: &Endpoint) -> io::Result<LocalListener> {
-        LocalListener::bind_with(endpoint, PipeSecurity::system()?, PeerPolicy::Administrators)
+        LocalListener::bind_with(endpoint, SecurityDescriptor::system()?, PeerPolicy::Administrators)
     }
 
-    fn bind_with(endpoint: &Endpoint, security: PipeSecurity, policy: PeerPolicy) -> io::Result<LocalListener> {
+    fn bind_with(endpoint: &Endpoint, security: SecurityDescriptor, policy: PeerPolicy) -> io::Result<LocalListener> {
         let name = to_wide(endpoint.as_os_str());
         let waiting = create_instance(&name, &security, true).map_err(|e| {
             if e.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) {
@@ -438,7 +438,7 @@ impl Canceller {
     }
 }
 
-fn create_instance(name: &[u16], security: &PipeSecurity, first: bool) -> io::Result<OwnedHandle> {
+fn create_instance(name: &[u16], security: &SecurityDescriptor, first: bool) -> io::Result<OwnedHandle> {
     let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first {
         // Fails if any process already created this name, so nobody can
@@ -466,21 +466,22 @@ fn create_instance(name: &[u16], security: &PipeSecurity, first: bool) -> io::Re
     Ok(owned(handle))
 }
 
-/// Security descriptor of a pipe: `D:P(A;;GA;;;<sid>)`, a protected DACL
-/// granting the given SID full access and nobody else anything,
-/// administrators and SYSTEM included; or `SYSTEM_PIPE_SDDL`.
-struct PipeSecurity(LocalDescriptor);
+/// A security descriptor built from SDDL, for creating pipes and other
+/// objects with it. Pipes get `D:P(A;;GA;;;<sid>)`, a protected DACL granting
+/// the given SID full access and nobody else anything, administrators and
+/// SYSTEM included; or `SYSTEM_PIPE_SDDL`.
+pub struct SecurityDescriptor(LocalDescriptor);
 
-impl PipeSecurity {
-    fn only(sid: &str) -> io::Result<PipeSecurity> {
-        PipeSecurity::from_sddl(&format!("D:P(A;;GA;;;{sid})"))
+impl SecurityDescriptor {
+    fn only(sid: &str) -> io::Result<SecurityDescriptor> {
+        SecurityDescriptor::from_sddl(&format!("D:P(A;;GA;;;{sid})"))
     }
 
-    fn system() -> io::Result<PipeSecurity> {
-        PipeSecurity::from_sddl(SYSTEM_PIPE_SDDL)
+    fn system() -> io::Result<SecurityDescriptor> {
+        SecurityDescriptor::from_sddl(SYSTEM_PIPE_SDDL)
     }
 
-    fn from_sddl(sddl: &str) -> io::Result<PipeSecurity> {
+    pub fn from_sddl(sddl: &str) -> io::Result<SecurityDescriptor> {
         let sddl = to_wide(sddl);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `sddl` is NUL-terminated; `sd` receives a LocalAlloc'd descriptor.
@@ -488,10 +489,11 @@ impl PipeSecurity {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None)
         }
         .map_err(io_error)?;
-        Ok(PipeSecurity(LocalDescriptor(sd)))
+        Ok(SecurityDescriptor(LocalDescriptor(sd)))
     }
 
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+    /// Attributes pointing at this descriptor; valid while it lives.
+    pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.0 .0 .0,
@@ -850,7 +852,7 @@ mod tests {
 
     #[test]
     fn system_security_descriptor_parses() {
-        PipeSecurity::system().unwrap();
+        SecurityDescriptor::system().unwrap();
     }
 
     #[test]

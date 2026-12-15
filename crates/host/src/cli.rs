@@ -6,6 +6,9 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
+#[cfg(windows)]
+use sshr_proto::paths::HOST_LOG_FILE;
+
 use crate::platform::{create_platform, PlatformOptions};
 use crate::{bridge, logging, server};
 
@@ -47,6 +50,10 @@ enum Command {
     /// Stop the service and remove its LaunchAgent or scheduled task (the app and logs stay).
     #[cfg(any(target_os = "macos", windows))]
     Uninstall,
+    /// Run the Windows system service (started by the service control manager).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Service,
 }
 
 /// Runs the host command line. `program` is how this executable reaches the
@@ -79,7 +86,11 @@ fn run(command: Command, service_prefix: &[&str]) -> Result<()> {
             #[cfg(windows)]
             system,
         } => {
-            init_serve_logging(stdio || log_stderr);
+            #[cfg(windows)]
+            let log_file = if system { logging::system_log_file(HOST_LOG_FILE) } else { logging::default_log_file() };
+            #[cfg(not(windows))]
+            let log_file = logging::default_log_file();
+            logging::init_file_or_stderr(log_file, stdio || log_stderr);
             #[cfg(windows)]
             crate::windows::dpi::set_per_monitor_v2();
             let platform = create_platform(PlatformOptions { fake_capture });
@@ -115,6 +126,8 @@ fn run(command: Command, service_prefix: &[&str]) -> Result<()> {
             logging::init_stderr("info");
             crate::install::uninstall(service_prefix)
         }
+        #[cfg(windows)]
+        Command::Service => crate::windows::service::run(service_prefix),
     }
 }
 
@@ -135,13 +148,7 @@ fn launch(_service_prefix: &[&str]) -> ExitCode {
 /// Logs, panics included, to `sshr-host.log` in the log directory, or to
 /// stderr when asked or when that directory is unknown.
 pub fn init_serve_logging(to_stderr: bool) {
-    match logging::default_log_file() {
-        Some(path) if !to_stderr => {
-            logging::init_file(&path, "info");
-            logging::log_panics_to(path);
-        }
-        _ => logging::init_stderr("info"),
-    }
+    logging::init_file_or_stderr(logging::default_log_file(), to_stderr);
 }
 
 #[cfg(not(windows))]

@@ -13,6 +13,38 @@ pub fn default_log_file() -> Option<PathBuf> {
     sshr_proto::paths::log_dir().ok().map(|dir| dir.join(sshr_proto::paths::HOST_LOG_FILE))
 }
 
+/// Log file `name` in the system service's log directory
+/// (`%ProgramData%\SSHRemote\logs`), which is created with its protected
+/// DACL when missing; `None` when that fails.
+#[cfg(windows)]
+pub fn system_log_file(name: &str) -> Option<PathBuf> {
+    use crate::windows::system_paths::{create_protected_dir, LOG_DIR_SDDL};
+    use crate::windows::system_paths::SystemDirs;
+    let dir = SystemDirs::current().map_err(anyhow::Error::from).and_then(|dirs| {
+        create_protected_dir(&dirs.log, LOG_DIR_SDDL)?;
+        Ok(dirs.log)
+    });
+    match dir {
+        Ok(dir) => Some(dir.join(name)),
+        Err(e) => {
+            eprintln!("cannot prepare the system log directory: {e:#}");
+            None
+        }
+    }
+}
+
+/// Logs, panics included, to `file`, or to stderr when asked or when there
+/// is no file.
+pub fn init_file_or_stderr(file: Option<PathBuf>, to_stderr: bool) {
+    match file {
+        Some(path) if !to_stderr => {
+            init_file(&path, "info");
+            log_panics_to(path);
+        }
+        _ => init_stderr("info"),
+    }
+}
+
 /// Appends logs to `path`, falling back to stderr if it cannot be opened.
 pub fn init_file(path: &Path, default: &str) {
     if let Some(dir) = path.parent() {
