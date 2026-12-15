@@ -361,8 +361,9 @@ mod windows_service_main {
 
         fn active_session(&self) -> Option<u32> {
             // SAFETY: no arguments; returns 0xFFFFFFFF while the console session is being switched.
+            // Session 0 never hosts a desktop the worker could show.
             let session = unsafe { WTSGetActiveConsoleSessionId() };
-            (session != u32::MAX).then_some(session)
+            (session != u32::MAX && session != 0).then_some(session)
         }
 
         fn spawn(&mut self, session: u32) -> Result<WorkerProcess> {
@@ -376,7 +377,6 @@ mod windows_service_main {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -190,7 +190,7 @@ fn check() -> Result<()> {
     let session = state.process_session.map_or("unknown".into(), |s| s.to_string());
     let where_ = if state.on_console() { "ok" } else { "NOT the console session (session 0, remote desktop or switched user)" };
     println!("session:         {session}, active console session {} ({where_})", state.console_session);
-    let desktop = state.input_desktop.as_deref().unwrap_or("secure desktop (lock screen or UAC)");
+    let desktop = state.input_desktop.as_deref().unwrap_or("unreadable (a secure desktop, or not the console session)");
     println!("input desktop:   {desktop}");
     println!("DPI awareness:   {}", dpi::describe());
     match displays::enumerate() {
@@ -198,8 +198,8 @@ fn check() -> Result<()> {
         Err(e) => println!("displays:        unavailable ({e})"),
     }
     let system_service = print_system_service_status();
-    print_service_status();
     if !system_service {
+        print_service_status();
         println!("note: without the system service, input does not reach windows of programs running as administrator, the lock screen or UAC prompts.");
     }
     Ok(())

@@ -192,7 +192,7 @@ impl Injector {
             device = ?injector.device,
             rect = ?injector.display,
             desktop = ?injector.desktop,
-            "input injector ready; windows of elevated programs ignore it unless the host runs elevated too"
+            "input injector ready; windows of elevated programs ignore it unless the host runs elevated or as the system service"
         );
         injector
     }

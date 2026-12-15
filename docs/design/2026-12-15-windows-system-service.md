@@ -154,7 +154,7 @@ UU 远程、TeamViewer、RustDesk 的做法是：一个以 SYSTEM 运行在会�
 1. `OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY)`。
 2. `DuplicateTokenEx(..., SecurityImpersonation, TokenPrimary)`。
 3. `SetTokenInformation(TokenSessionId, <控制台会话>)`（需要 `SeTcbPrivilege`，LocalSystem 默认拥有且已启用）。
-4. `CreateProcessAsUserW(token, "<ProgramFiles>\SSHRemote\sshr.exe", "... host serve --system", STARTUPINFOW{ lpDesktop: "winsta0\\default" }, CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT)`，放进 Job 后 `ResumeThread`。
+4. `CreateProcessAsUserW(token, "<ProgramFiles>\SSHRemote\sshr.exe", "... host serve --system", STARTUPINFOW{ lpDesktop: "winsta0\\default" }, CREATE_NO_WINDOW | CREATE_SUSPENDED)`（环境块传空，继承服务的环境），放进 Job 后 `ResumeThread`。
 5. 工作进程的标准输出、错误不接管，它自己写 `sshr-host.log`。
 
 #### 4.4.3 跟随输入桌面（工作进程）
@@ -279,29 +279,32 @@ Windows 的检查项：
   - 完成标准：`cargo test -p sshr-proto -p sshr-host` 通过；CI 打包（Windows 编译）通过
   - 验证：macOS `cargo test -p sshr-proto -p sshr-host`、`cargo clippy -p sshr-proto -p sshr-host --all-targets -- -D warnings` 通过；CI 打包 49479446077 通过；独立验证后修正：服务是否安装只认“服务不存在”（查询被拒也算已安装）、读管道所有者失败按身份不符处理、提示带账户名；`paths::known_folder` 改为公开供 host 复用；改动 local_ipc/windows.rs、local_ipc/mod.rs、paths.rs、host windows/system_paths.rs、server.rs、bridge.rs、cli.rs
 
-- [~] 阶段2：系统服务与工作进程看护
+- [x] 阶段2：系统服务与工作进程看护
   - 涉及模块：crates/host（src/windows/service/mod.rs 新建、src/windows/service/spawn.rs 新建、src/windows/mod.rs、src/cli.rs、src/logging.rs、Cargo.toml：windows 特性加 `Win32_System_JobObjects`、`Win32_System_Environment`）
   - 依赖：阶段1
   - 验证方式：独立
   - 内容：`host service` 子命令（处理 STOP/SHUTDOWN/SESSIONCHANGE）；在控制台会话以 SYSTEM 令牌拉起 `host serve --system`（4.4.2），Job 对象、失败后按间隔重拉、会话号变化时重拉；日志目录（受保护 DACL）和服务、工作进程日志。单元测试覆盖重拉间隔和命令行拼接
   - 完成标准：`cargo test -p sshr-host` 通过；CI 打包通过；在测试电脑上手工复制到 Program Files 并 `sc create` 注册后，`sc start SSHRemoteHost` 能拉起工作进程（`sshr.exe` 用户为 SYSTEM、会话为控制台会话），控制端能连上并看到普通桌面
+  - 验证：macOS `cargo test -p sshr-host`、clippy 通过；CI 打包 49481769857 通过；测试电脑上手工 `sc create`/`sc start` 后工作进程为会话 1 的 SYSTEM、系统管道存在、日志目录 DACL 符合 SDDL，控制端经系统管道连上并收到画面；杀工作进程后按 1 秒、2 秒间隔重拉，`sc stop` 后工作进程退出、服务 STOPPED；服务已装未运行时 15 秒后给出中文提示；独立验证无阻塞问题，按建议排除会话 0、方案 4.4.2 去掉 CREATE_UNICODE_ENVIRONMENT（环境块传空）；改动 windows/service/mod.rs、windows/service/spawn.rs、cli.rs、logging.rs、Cargo.toml
 
-- [~] 阶段3：跟随输入桌面
+- [x] 阶段3：跟随输入桌面
   - 涉及模块：crates/host（src/windows/desktop.rs 新建、src/windows/capture.rs、src/windows/input/sendinput.rs、src/windows/power.rs、src/windows/session.rs、src/windows/mod.rs）
   - 依赖：阶段2
   - 验证方式：独立
   - 内容：`InputDesktop`（`attach`、`changed`）；抓屏线程建复制前和 `ACCESS_LOST`/`E_ACCESSDENIED` 时切到输入桌面；`WinInjector` 改为专门的注入线程，注入前检查桌面变化，失败时切换后重试一次；唤醒屏幕在保持亮屏线程上切到输入桌面后发送；`input_desktop_name` 改为 `pub(crate)`
   - 完成标准：`cargo test -p sshr-host` 通过；CI 打包通过；测试电脑上用阶段2 的手工服务：控制端连上后 Win+L 能看到锁屏并输入密码解锁；运行需要管理员的程序能看到 UAC 窗口并点“是”；计划任务模式下锁屏仍发 `CaptureBlocked`（日志确认）
   - 试用点：控制端连上测试电脑后按 Win+L，确认能看到锁屏并输入密码解锁；再运行一个需要管理员权限的程序，确认能点 UAC 的“是”
+  - 验证：macOS `cargo test -p sshr-host`、clippy 通过；CI 打包 49483599860、49485685826 通过；独立验证无阻塞问题；测试电脑上系统服务模式下锁屏时日志 `attached to input desktop from=Default to=Winlogon`、帧持续到达、无 CaptureBlocked，用协议脚本输入密码后切回 Default、解锁成功；UAC 窗口可见并点“是”后弹出管理员 cmd；修正系统服务模式下误导的日志文字；未验证：计划任务模式锁屏发 CaptureBlocked、屏幕熄灭后唤醒（并入阶段5）；改动 windows/desktop.rs、capture.rs、input/sendinput.rs、power.rs、session.rs、platform.rs
 
-- [~] 阶段4：安装、卸载与主界面
+- [x] 阶段4：安装、卸载与主界面
   - 涉及模块：crates/host（src/install/windows/system_service.rs 新建、src/install/windows/service.rs、src/install/windows.rs、src/install/mod.rs、src/cli.rs 的 check 输出）、crates/client（src/host_service.rs）、packaging/windows/installer.nsi
   - 依赖：阶段2
   - 验证方式：独立
   - 内容：按 4.4.5 实现系统服务的安装、升级、卸载（等 SCM 报告停止、复制 `sshr.exe` 到 Program Files、注册服务、删除旧计划任务），标准用户继续走计划任务；`service_running`、`service_outdated`（版本比较）按模式判断；`host check` 显示服务状态、已装版本、管道所有者；主界面检查项和提示按 4.4.6；安装程序按 4.4.5 调整
   - 完成标准：`cargo test -p sshr-host -p sshr-client` 通过；CI 打包通过；测试电脑上先 `sc delete` 阶段2 的手工服务，从计划任务模式执行 `host install` 后，`sc query SSHRemoteHost` 为 RUNNING、计划任务已删除、`host check` 显示服务运行；用新安装包覆盖安装只弹一次 UAC
+  - 验证：macOS `cargo test -p sshr-host -p sshr-client`、clippy 通过；CI 打包 49485685826 通过；独立验证后修正：数据和日志目录按句柄核对所有者并设受保护 DACL、计划任务模式升级只跑一次新版 `host install`（拒绝 UAC 时恢复计划任务）、安装失败时重启旧服务、标准用户退出码 3 与提示、文件占用重试、服务账户固定 LocalSystem；测试电脑上从计划任务模式 `host install` 退出码 0，服务 RUNNING（自动启动、LocalSystem、失败 60 秒后重启），计划任务已删，目录所有者 Administrators、DACL 受保护，`host check` 显示服务运行、版本 0.3.0、管道所有者 SYSTEM，再次 `host install` 升级正常；`host check` 在服务模式下不再显示用户管道状态；未验证：安装程序和主界面（网速不够传安装包，并入阶段5 由用户试）；改动 install/windows/system_service.rs、install/windows/service.rs、install/windows.rs、install/mod.rs、cli.rs、windows/system_paths.rs、logging.rs、proto local_ipc/windows.rs、client host_service.rs、installer.nsi
 
-- [ ] 阶段5：真机整体验证
+- [~] 阶段5：真机整体验证
   - 涉及模块：无代码改动（发现问题在对应模块修，记入修复记录）
   - 依赖：阶段3、阶段4
   - 内容：在测试电脑上按第 7 节“真机验证”逐条检查，记录结果
