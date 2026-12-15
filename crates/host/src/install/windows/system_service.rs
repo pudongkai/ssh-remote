@@ -198,7 +198,7 @@ fn open(manager: &ServiceManager, access: ServiceAccess) -> Result<Option<Servic
 /// starting cannot take the stop request, so that is waited out first.
 /// Returns whether it was not stopped already.
 fn stop(service: &Service) -> Result<bool> {
-    let state = wait_while(service, ServiceState::StartPending)?;
+    let state = wait_until(service, |s| s != ServiceState::StartPending)?;
     if state == ServiceState::Stopped {
         return Ok(false);
     }
@@ -209,7 +209,9 @@ fn stop(service: &Service) -> Result<bool> {
         }
         Err(e) => return Err(e).context("stop the system service"),
     }
-    let state = wait_while(service, ServiceState::StopPending)?;
+    // The service may still report Running right after the request, so wait for
+    // Stopped itself rather than for the end of StopPending.
+    let state = wait_until(service, |s| s == ServiceState::Stopped)?;
     if state != ServiceState::Stopped {
         bail!("系统服务 {SERVICE_NAME} 在 {} 秒内没有停止（状态 {state:?}），请稍后再试。", SERVICE_STOP_TIMEOUT.as_secs());
     }
@@ -217,13 +219,13 @@ fn stop(service: &Service) -> Result<bool> {
     Ok(true)
 }
 
-/// Queries the service until its state is no longer `pending` or
+/// Queries the service until `done` holds for its state or
 /// `SERVICE_STOP_TIMEOUT` passed, and returns the last state.
-fn wait_while(service: &Service, pending: ServiceState) -> Result<ServiceState> {
+fn wait_until(service: &Service, done: impl Fn(ServiceState) -> bool) -> Result<ServiceState> {
     let deadline = Instant::now() + SERVICE_STOP_TIMEOUT;
     loop {
         let state = service.query_status().context("query the system service")?.current_state;
-        if state != pending || Instant::now() >= deadline {
+        if done(state) || Instant::now() >= deadline {
             return Ok(state);
         }
         thread::sleep(SCM_POLL);
