@@ -1,4 +1,5 @@
-//! `serve`: accept sessions on the per-user local channel, or run one over stdio.
+//! `serve`: accept sessions on the per-user local channel (or, on Windows,
+//! the system pipe), or run one over stdio.
 
 use std::fs;
 use std::io;
@@ -27,6 +28,44 @@ const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 /// `$SSHR_SOCKET`, else the per-user default (`local_ipc::host_endpoint`).
 pub fn endpoint() -> Result<Endpoint> {
     Endpoint::from_env_or(SOCKET_ENV, local_ipc::host_endpoint).context("host endpoint")
+}
+
+/// The local channel the host serves and `bridge` connects to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Channel {
+    /// `endpoint()`; peers run as this user.
+    User(Endpoint),
+    /// The machine-wide pipe of the Windows system service; peers are
+    /// administrators.
+    #[cfg(windows)]
+    System(Endpoint),
+}
+
+impl Channel {
+    pub fn user() -> Result<Channel> {
+        Ok(Channel::User(endpoint()?))
+    }
+
+    #[cfg(windows)]
+    pub fn system() -> Channel {
+        Channel::System(local_ipc::system_host_endpoint())
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        match self {
+            Channel::User(endpoint) => endpoint,
+            #[cfg(windows)]
+            Channel::System(endpoint) => endpoint,
+        }
+    }
+
+    fn bind(&self) -> io::Result<LocalListener> {
+        match self {
+            Channel::User(endpoint) => LocalListener::bind(endpoint),
+            #[cfg(windows)]
+            Channel::System(endpoint) => LocalListener::bind_system(endpoint),
+        }
+    }
 }
 
 /// Where the service on `endpoint` records which build of the executable it
@@ -76,12 +115,20 @@ fn write_build_stamp(endpoint: &Endpoint) -> Result<()> {
     fs::write(&stamp, exe_fingerprint(&exe)?).with_context(|| format!("write {}", stamp.display()))
 }
 
-/// Serves sessions on `endpoint` forever. A connection that completes the
-/// handshake replaces the current session.
-pub fn serve_socket(endpoint: &Endpoint, platform: Arc<dyn Platform>) -> Result<()> {
-    let mut listener = LocalListener::bind(endpoint).with_context(|| format!("listen on {endpoint}"))?;
-    if let Err(e) = write_build_stamp(endpoint) {
-        tracing::warn!(error = %e, "cannot record service build");
+/// Serves sessions on `channel` forever. A connection that completes the
+/// handshake replaces the current session. Only the per-user channel records
+/// a build stamp; the system service is compared by version instead.
+pub fn serve_socket(channel: &Channel, platform: Arc<dyn Platform>) -> Result<()> {
+    let endpoint = channel.endpoint();
+    let mut listener = channel.bind().with_context(|| format!("listen on {endpoint}"))?;
+    match channel {
+        Channel::User(endpoint) => {
+            if let Err(e) = write_build_stamp(endpoint) {
+                tracing::warn!(error = %e, "cannot record service build");
+            }
+        }
+        #[cfg(windows)]
+        Channel::System(_) => {}
     }
     tracing::info!(%endpoint, "listening");
     let current: CurrentSession = Arc::default();

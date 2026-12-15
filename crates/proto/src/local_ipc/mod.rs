@@ -5,6 +5,10 @@
 //! ACL admits only the current user. Both sides also check that the process
 //! on the other end runs as the same user.
 //!
+//! On Windows the host may instead run under the system service, on one
+//! machine-wide pipe owned by LocalSystem that administrators connect to
+//! (`bind_system` / `connect_system`).
+//!
 //! `LocalStream` offers blocking `Read`/`Write`, and one handle may be read
 //! on one thread while a clone is written on another.
 
@@ -20,7 +24,10 @@ use std::io;
 #[cfg(unix)]
 pub use unix::{host_endpoint, Canceller, LocalListener, LocalStream};
 #[cfg(windows)]
-pub use windows::{current_user_sid, endpoint_exists, host_endpoint, Canceller, LocalListener, LocalStream};
+pub use windows::{
+    current_user_sid, endpoint_exists, host_endpoint, is_administrator, system_host_endpoint, Canceller, LocalListener,
+    LocalStream,
+};
 
 /// Where a listener can be reached: a socket path on Unix, a pipe name
 /// (`\\.\pipe\...`) on Windows.
@@ -63,6 +70,16 @@ pub const PIPE_PREFIX: &str = r"\\.\pipe\";
 
 /// Longest pipe name Windows accepts, prefix included.
 pub const MAX_PIPE_NAME: usize = 256;
+
+/// Pipe of the host run by the Windows system service, one per machine.
+pub const SYSTEM_HOST_PIPE: &str = r"\\.\pipe\sshr-host-system";
+
+/// Security descriptor of `SYSTEM_HOST_PIPE`: owned by LocalSystem, with a
+/// protected DACL giving SYSTEM full access and Administrators `0x0012019B`,
+/// which is read and write access without `FILE_APPEND_DATA`. On a pipe that
+/// right creates another instance, so leaving it out keeps administrators'
+/// processes from serving the pipe and posing as the host.
+pub const SYSTEM_PIPE_SDDL: &str = "O:SYD:P(A;;GA;;;SY)(A;;0x0012019B;;;BA)";
 
 /// Pipe of a per-user service: `\\.\pipe\sshr-<tag>-<sid>`. The SID keeps
 /// users apart and, unlike the user name, holds only ASCII letters, digits
@@ -140,6 +157,29 @@ mod tests {
     fn pipe_name_cannot_escape_prefix() {
         let name = pipe_name_for(r"..\evil\x y", "host");
         assert_valid_pipe_name(&name);
+    }
+
+    #[test]
+    fn system_pipe_name_is_fixed_and_valid() {
+        assert_eq!(SYSTEM_HOST_PIPE, r"\\.\pipe\sshr-host-system");
+        assert_valid_pipe_name(SYSTEM_HOST_PIPE);
+    }
+
+    #[test]
+    fn system_pipe_sddl_is_owned_by_system_and_admits_administrators_without_create_instance() {
+        assert!(SYSTEM_PIPE_SDDL.starts_with("O:SY"), "{SYSTEM_PIPE_SDDL}");
+        assert!(SYSTEM_PIPE_SDDL.contains("D:P(A;;GA;;;SY)"), "{SYSTEM_PIPE_SDDL}");
+        assert!(SYSTEM_PIPE_SDDL.contains("(A;;0x0012019B;;;BA)"), "{SYSTEM_PIPE_SDDL}");
+        assert_eq!(SYSTEM_PIPE_SDDL.matches("(A;").count(), 2, "only SYSTEM and Administrators get access");
+
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        const FILE_WRITE_DATA: u32 = 0x0002;
+        const FILE_APPEND_DATA: u32 = 0x0004;
+        let hex = SYSTEM_PIPE_SDDL.split("(A;;0x").nth(1).and_then(|ace| ace.split(';').next()).unwrap();
+        let mask = u32::from_str_radix(hex, 16).unwrap();
+        assert_eq!(mask & FILE_GENERIC_READ, FILE_GENERIC_READ);
+        assert_eq!(mask & FILE_WRITE_DATA, FILE_WRITE_DATA);
+        assert_eq!(mask & FILE_APPEND_DATA, 0);
     }
 
     #[test]

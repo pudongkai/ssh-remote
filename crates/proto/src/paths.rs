@@ -89,7 +89,7 @@ fn platform_dirs() -> io::Result<Dirs> {
 /// The shell's known folder, else the environment variable that normally
 /// holds the same path.
 #[cfg(windows)]
-fn known_folder(id: &windows::core::GUID, env: &str) -> io::Result<PathBuf> {
+pub fn known_folder(id: &windows::core::GUID, env: &str) -> io::Result<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
     // SAFETY: the returned buffer is a NUL-terminated string owned by the

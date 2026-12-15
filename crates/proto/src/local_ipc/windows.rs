@@ -1,6 +1,10 @@
 //! Named pipes. The pipe's DACL lists only the current user's SID, and both
 //! ends compare the SID of the process on the other end with their own.
 //!
+//! The system pipe (`bind_system` / `connect_system`) is owned by
+//! LocalSystem and admits Administrators: the server checks that the client's
+//! token has that group, the client checks that SYSTEM owns the pipe.
+//!
 //! Handles are opened for overlapped I/O: on a synchronous handle Windows
 //! runs I/O on one file object one call at a time, so a thread blocked in
 //! `read` would hold up every `write` from another thread. Each operation
@@ -20,16 +24,18 @@ use windows::Win32::Foundation::{
     GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::Security::{
-    EqualSid, GetTokenInformation, RevertToSelf, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER,
+    CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, RevertToSelf, TokenUser,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    FILE_SHARE_NONE, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -43,7 +49,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-use super::{cancelled_error, pipe_name_for, private_pipe_name, wrong_user_error, Endpoint};
+use super::{
+    cancelled_error, pipe_name_for, private_pipe_name, wrong_user_error, Endpoint, SYSTEM_HOST_PIPE, SYSTEM_PIPE_SDDL,
+};
 use crate::win_str::to_wide;
 use crate::ShutdownWrite;
 
@@ -56,6 +64,11 @@ const BUSY_WAIT: Duration = Duration::from_secs(2);
 /// `\\.\pipe\sshr-host-<SID>`.
 pub fn host_endpoint() -> io::Result<Endpoint> {
     Ok(Endpoint::new(pipe_name_for(&current_user_sid()?, "host")))
+}
+
+/// `\\.\pipe\sshr-host-system`, served by the system service's host.
+pub fn system_host_endpoint() -> Endpoint {
+    Endpoint::new(SYSTEM_HOST_PIPE)
 }
 
 /// Whether a server is listening on `endpoint`, without connecting: a
@@ -76,6 +89,13 @@ pub fn endpoint_exists(endpoint: &Endpoint) -> bool {
 /// must differ between users of one machine.
 pub fn current_user_sid() -> io::Result<String> {
     TokenUserInfo::current()?.sid_string()
+}
+
+/// Whether this process has the Administrators group enabled: elevated, or
+/// an administrator with UAC off. A UAC-filtered token holds the group for
+/// deny only and does not count.
+pub fn is_administrator() -> io::Result<bool> {
+    is_admin_token(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -113,22 +133,22 @@ impl LocalStream {
     /// Opens the pipe and checks that the serving process runs as this user.
     /// Waits up to two seconds while all instances are busy.
     pub fn connect(endpoint: &Endpoint) -> io::Result<LocalStream> {
-        let name = to_wide(endpoint.as_os_str());
-        let deadline = Instant::now() + BUSY_WAIT;
-        let pipe = loop {
-            match open_pipe(&name) {
-                Ok(pipe) => break pipe,
-                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && Instant::now() < deadline => {
-                    // SAFETY: `name` is NUL-terminated and outlives the call.
-                    let _ = unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), BUSY_WAIT.as_millis() as u32) };
-                }
-                Err(e) => return Err(e),
-            }
-        };
+        let pipe = open_pipe_waiting(endpoint, GENERIC_READ.0 | GENERIC_WRITE.0)?;
         let mut pid = 0;
         // SAFETY: valid pipe handle and out-pointer.
         unsafe { GetNamedPipeServerProcessId(raw(&pipe), &mut pid) }.map_err(io_error)?;
         check_peer_pid(pid, "server")?;
+        LocalStream::new(pipe)
+    }
+
+    /// Opens the system pipe and checks that LocalSystem owns it, so a pipe
+    /// another user created first is never used. Asks for read and write-data
+    /// access only: `GENERIC_WRITE` includes the create-instance right, which
+    /// the pipe's DACL denies to administrators. Waits up to two seconds while
+    /// all instances are busy; a wrong owner fails with `PermissionDenied`.
+    pub fn connect_system(endpoint: &Endpoint) -> io::Result<LocalStream> {
+        let pipe = open_pipe_waiting(endpoint, GENERIC_READ.0 | FILE_WRITE_DATA.0)?;
+        check_owner_is_system(&pipe, endpoint)?;
         LocalStream::new(pipe)
     }
 
@@ -233,7 +253,24 @@ fn stopped_error() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "connection shut down")
 }
 
-fn open_pipe(name: &[u16]) -> io::Result<OwnedHandle> {
+/// Opens `endpoint` with `access`, retrying for up to `BUSY_WAIT` while all
+/// instances are busy.
+fn open_pipe_waiting(endpoint: &Endpoint, access: u32) -> io::Result<OwnedHandle> {
+    let name = to_wide(endpoint.as_os_str());
+    let deadline = Instant::now() + BUSY_WAIT;
+    loop {
+        match open_pipe(&name, access) {
+            Ok(pipe) => return Ok(pipe),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && Instant::now() < deadline => {
+                // SAFETY: `name` is NUL-terminated and outlives the call.
+                let _ = unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), BUSY_WAIT.as_millis() as u32) };
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn open_pipe(name: &[u16], access: u32) -> io::Result<OwnedHandle> {
     // Identification level only: the server may learn who we are but cannot
     // act as us.
     let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
@@ -241,7 +278,7 @@ fn open_pipe(name: &[u16]) -> io::Result<OwnedHandle> {
     let handle = unsafe {
         CreateFileW(
             PCWSTR(name.as_ptr()),
-            GENERIC_READ.0 | GENERIC_WRITE.0,
+            access,
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
@@ -256,12 +293,14 @@ fn open_pipe(name: &[u16]) -> io::Result<OwnedHandle> {
 // ---------------------------------------------------------------------------
 // Listener
 
-/// Pipe server that accepts only connections from this user. One instance is
-/// always waiting; `accept` creates the next before handing out the current.
+/// Pipe server that accepts only the clients its `PeerPolicy` allows. One
+/// instance is always waiting; `accept` creates the next before handing out
+/// the current.
 pub struct LocalListener {
     endpoint: Endpoint,
     name: Vec<u16>,
     security: PipeSecurity,
+    policy: PeerPolicy,
     waiting: OwnedHandle,
     /// Manual-reset event set by `Canceller::cancel`.
     cancel: Arc<OwnedHandle>,
@@ -271,8 +310,18 @@ impl LocalListener {
     /// Creates the first instance of the pipe. Fails if the name exists,
     /// which for the host pipe means another `serve` is already running.
     pub fn bind(endpoint: &Endpoint) -> io::Result<LocalListener> {
-        let user = TokenUserInfo::current()?;
-        let security = PipeSecurity::only(&user.sid_string()?)?;
+        let security = PipeSecurity::only(&TokenUserInfo::current()?.sid_string()?)?;
+        LocalListener::bind_with(endpoint, security, PeerPolicy::SameUser)
+    }
+
+    /// Creates the first instance of the system pipe (`SYSTEM_PIPE_SDDL`),
+    /// which only a process running as LocalSystem can do. Accepts clients
+    /// whose token has the Administrators group enabled.
+    pub fn bind_system(endpoint: &Endpoint) -> io::Result<LocalListener> {
+        LocalListener::bind_with(endpoint, PipeSecurity::system()?, PeerPolicy::Administrators)
+    }
+
+    fn bind_with(endpoint: &Endpoint, security: PipeSecurity, policy: PeerPolicy) -> io::Result<LocalListener> {
         let name = to_wide(endpoint.as_os_str());
         let waiting = create_instance(&name, &security, true).map_err(|e| {
             if e.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) {
@@ -284,7 +333,8 @@ impl LocalListener {
                 e
             }
         })?;
-        Ok(LocalListener { endpoint: endpoint.clone(), name, security, waiting, cancel: Arc::new(new_event()?) })
+        let cancel = Arc::new(new_event()?);
+        Ok(LocalListener { endpoint: endpoint.clone(), name, security, policy, waiting, cancel })
     }
 
     /// A one-off pipe with a random name, e.g. for askpass.
@@ -298,7 +348,7 @@ impl LocalListener {
         &self.endpoint
     }
 
-    /// Waits for the next connection. A peer running as another user is
+    /// Waits for the next connection. A peer the policy does not allow is
     /// dropped and reported as `PermissionDenied`; after `Canceller::cancel`
     /// the error kind is `local_ipc::CANCELLED`.
     pub fn accept(&mut self) -> io::Result<LocalStream> {
@@ -316,7 +366,7 @@ impl LocalListener {
         let mut pid = 0;
         // SAFETY: valid pipe handle and out-pointer.
         unsafe { GetNamedPipeClientProcessId(raw(&pipe), &mut pid) }.map_err(io_error)?;
-        check_pipe_client(raw(&pipe), pid)?;
+        self.policy.check(raw(&pipe), pid)?;
         LocalStream::new(pipe)
     }
 
@@ -355,6 +405,24 @@ impl LocalListener {
     /// Lets another thread end a blocked `accept`.
     pub fn canceller(&self) -> Canceller {
         Canceller { cancel: self.cancel.clone() }
+    }
+}
+
+/// Which clients `LocalListener::accept` lets in.
+#[derive(Debug, Clone, Copy)]
+enum PeerPolicy {
+    /// Clients running as the current user.
+    SameUser,
+    /// Clients whose token has the Administrators group enabled.
+    Administrators,
+}
+
+impl PeerPolicy {
+    fn check(self, pipe: HANDLE, pid: u32) -> io::Result<()> {
+        match self {
+            PeerPolicy::SameUser => check_pipe_client(pipe, pid),
+            PeerPolicy::Administrators => check_admin_client(pipe, pid),
+        }
     }
 }
 
@@ -398,40 +466,80 @@ fn create_instance(name: &[u16], security: &PipeSecurity, first: bool) -> io::Re
     Ok(owned(handle))
 }
 
-/// Security descriptor `D:P(A;;GA;;;<sid>)`: a protected DACL granting the
-/// given SID full access and nobody else anything, administrators and
-/// SYSTEM included.
-struct PipeSecurity(PSECURITY_DESCRIPTOR);
-
-// SAFETY: the descriptor is immutable after creation and freed only on drop.
-unsafe impl Send for PipeSecurity {}
+/// Security descriptor of a pipe: `D:P(A;;GA;;;<sid>)`, a protected DACL
+/// granting the given SID full access and nobody else anything,
+/// administrators and SYSTEM included; or `SYSTEM_PIPE_SDDL`.
+struct PipeSecurity(LocalDescriptor);
 
 impl PipeSecurity {
     fn only(sid: &str) -> io::Result<PipeSecurity> {
-        let sddl = to_wide(format!("D:P(A;;GA;;;{sid})"));
+        PipeSecurity::from_sddl(&format!("D:P(A;;GA;;;{sid})"))
+    }
+
+    fn system() -> io::Result<PipeSecurity> {
+        PipeSecurity::from_sddl(SYSTEM_PIPE_SDDL)
+    }
+
+    fn from_sddl(sddl: &str) -> io::Result<PipeSecurity> {
+        let sddl = to_wide(sddl);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `sddl` is NUL-terminated; `sd` receives a LocalAlloc'd descriptor.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None)
         }
         .map_err(io_error)?;
-        Ok(PipeSecurity(sd))
+        Ok(PipeSecurity(LocalDescriptor(sd)))
     }
 
     fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: self.0 .0,
+            lpSecurityDescriptor: self.0 .0 .0,
             bInheritHandle: false.into(),
         }
     }
 }
 
-impl Drop for PipeSecurity {
+/// A security descriptor allocated by the system with LocalAlloc.
+struct LocalDescriptor(PSECURITY_DESCRIPTOR);
+
+// SAFETY: the descriptor is immutable after creation and freed only on drop.
+unsafe impl Send for LocalDescriptor {}
+
+impl Drop for LocalDescriptor {
     fn drop(&mut self) {
-        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        // SAFETY: LocalAlloc'd by the call that returned it, freed once here.
         unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
     }
+}
+
+/// Fails with `PermissionDenied` unless LocalSystem owns `pipe`.
+fn check_owner_is_system(pipe: &OwnedHandle, endpoint: &Endpoint) -> io::Result<()> {
+    let mut owner = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: valid handle opened with READ_CONTROL and valid out-pointers;
+    // `owner` points into `sd`, which `_descriptor` frees after the last use.
+    let status = unsafe {
+        GetSecurityInfo(
+            raw(pipe),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        )
+    };
+    status.ok().map_err(io_error)?;
+    let _descriptor = LocalDescriptor(sd);
+    let system = WellKnownSid::new(WinLocalSystemSid)?;
+    // SAFETY: both SIDs are valid while `_descriptor` and `system` live.
+    if unsafe { EqualSid(owner, system.psid()) }.is_ok() {
+        return Ok(());
+    }
+    let sid = sid_to_string(owner).unwrap_or_else(|_| "?".into());
+    Err(wrong_user_error(format!("{endpoint} is owned by {sid}, not by SYSTEM")))
 }
 
 // ---------------------------------------------------------------------------
@@ -464,15 +572,7 @@ impl TokenUserInfo {
     /// elevated client (an administrator logged in over ssh) has a process a
     /// non-elevated service may not open.
     fn of_pipe_client(pipe: HANDLE) -> io::Result<TokenUserInfo> {
-        // SAFETY: valid, connected server pipe handle.
-        unsafe { ImpersonateNamedPipeClient(pipe) }.map_err(io_error)?;
-        let mut token = HANDLE::default();
-        // SAFETY: pseudo handle of this thread and a valid out-pointer.
-        let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) };
-        // SAFETY: plain call. A thread left acting as the client must not go on.
-        unsafe { RevertToSelf() }.expect("RevertToSelf");
-        opened.map_err(io_error)?;
-        TokenUserInfo::of_token(&owned(token))
+        TokenUserInfo::of_token(&pipe_client_token(pipe)?)
     }
 
     fn of_token(token: &OwnedHandle) -> io::Result<TokenUserInfo> {
@@ -493,14 +593,7 @@ impl TokenUserInfo {
     }
 
     fn sid_string(&self) -> io::Result<String> {
-        let mut text = windows::core::PWSTR::null();
-        // SAFETY: valid SID; `text` receives a LocalAlloc'd string freed below.
-        unsafe { ConvertSidToStringSidW(self.sid(), &mut text) }.map_err(io_error)?;
-        // SAFETY: NUL-terminated string from the call above.
-        let result = unsafe { text.to_string() };
-        // SAFETY: allocated by ConvertSidToStringSidW.
-        unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
-        result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        sid_to_string(self.sid())
     }
 
     fn same_user(&self, other: &TokenUserInfo) -> bool {
@@ -509,11 +602,83 @@ impl TokenUserInfo {
     }
 }
 
+/// String form (`S-1-5-...`) of a valid SID.
+fn sid_to_string(sid: PSID) -> io::Result<String> {
+    let mut text = windows::core::PWSTR::null();
+    // SAFETY: valid SID; `text` receives a LocalAlloc'd string freed below.
+    unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(io_error)?;
+    // SAFETY: NUL-terminated string from the call above.
+    let result = unsafe { text.to_string() };
+    // SAFETY: allocated by ConvertSidToStringSidW.
+    unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+    result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// The identification token of the client on a connected server pipe, read
+/// by impersonating the client for the duration of `OpenThreadToken`.
+fn pipe_client_token(pipe: HANDLE) -> io::Result<OwnedHandle> {
+    // SAFETY: valid, connected server pipe handle.
+    unsafe { ImpersonateNamedPipeClient(pipe) }.map_err(io_error)?;
+    let mut token = HANDLE::default();
+    // SAFETY: pseudo handle of this thread and a valid out-pointer.
+    let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) };
+    // SAFETY: plain call. A thread left acting as the client must not go on.
+    unsafe { RevertToSelf() }.expect("RevertToSelf");
+    opened.map_err(io_error)?;
+    Ok(owned(token))
+}
+
+/// A well-known SID (LocalSystem, Administrators) built without a lookup.
+struct WellKnownSid([u32; SID_WORDS]);
+
+/// `SECURITY_MAX_SID_SIZE` bytes as u32 words, which keeps the SID aligned.
+const SID_WORDS: usize = (SECURITY_MAX_SID_SIZE as usize).div_ceil(4);
+
+impl WellKnownSid {
+    fn new(kind: WELL_KNOWN_SID_TYPE) -> io::Result<WellKnownSid> {
+        let mut sid = WellKnownSid([0; SID_WORDS]);
+        let mut len = SECURITY_MAX_SID_SIZE;
+        // SAFETY: the buffer holds `len` bytes and outlives the call.
+        unsafe { CreateWellKnownSid(kind, None, Some(PSID(sid.0.as_mut_ptr().cast())), &mut len) }.map_err(io_error)?;
+        Ok(sid)
+    }
+
+    fn psid(&self) -> PSID {
+        PSID(self.0.as_ptr().cast_mut().cast())
+    }
+}
+
+/// Whether `token` has the Administrators group enabled. `None` checks the
+/// calling thread's impersonation token, or the process token when the
+/// thread is not impersonating; `Some` must be an impersonation token opened
+/// with `TOKEN_QUERY`.
+fn is_admin_token(token: Option<HANDLE>) -> io::Result<bool> {
+    let admins = WellKnownSid::new(WinBuiltinAdministratorsSid)?;
+    let mut member = windows::core::BOOL::default();
+    // SAFETY: valid SID and out-pointer; `token` is as documented above.
+    unsafe { CheckTokenMembership(token, admins.psid(), &mut member) }.map_err(io_error)?;
+    Ok(member.as_bool())
+}
+
+fn unidentified_client(pid: u32, e: io::Error) -> io::Error {
+    wrong_user_error(format!("cannot identify client pid {pid}: {e}"))
+}
+
 /// Fails unless the client on `pipe` (process `pid`, for the message) runs as the current user.
 fn check_pipe_client(pipe: HANDLE, pid: u32) -> io::Result<()> {
-    let peer = TokenUserInfo::of_pipe_client(pipe)
-        .map_err(|e| wrong_user_error(format!("cannot identify client pid {pid}: {e}")))?;
+    let peer = TokenUserInfo::of_pipe_client(pipe).map_err(|e| unidentified_client(pid, e))?;
     check_same_user(&peer, &format!("client pid {pid}"))
+}
+
+/// Fails unless the client on `pipe` (process `pid`, for the message) has
+/// the Administrators group enabled.
+fn check_admin_client(pipe: HANDLE, pid: u32) -> io::Result<()> {
+    let token = pipe_client_token(pipe).map_err(|e| unidentified_client(pid, e))?;
+    if is_admin_token(Some(raw(&token))).map_err(|e| unidentified_client(pid, e))? {
+        return Ok(());
+    }
+    let sid = TokenUserInfo::of_token(&token).and_then(|user| user.sid_string()).unwrap_or_else(|_| "?".into());
+    Err(wrong_user_error(format!("client pid {pid} runs as {sid}, not an administrator")))
 }
 
 /// Fails unless process `pid` runs as the current user.
@@ -681,6 +846,20 @@ mod tests {
             listener.accept().unwrap();
             client.join().unwrap();
         }
+    }
+
+    #[test]
+    fn system_security_descriptor_parses() {
+        PipeSecurity::system().unwrap();
+    }
+
+    #[test]
+    fn connect_system_refuses_a_pipe_not_owned_by_system() {
+        let ep = test_endpoint("owner");
+        let _listener = LocalListener::bind(&ep).unwrap();
+        let err = LocalStream::connect_system(&ep).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(err.to_string().contains("not by SYSTEM"), "{err}");
     }
 
     #[test]

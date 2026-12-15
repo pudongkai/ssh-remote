@@ -15,6 +15,7 @@ mod platform;
 mod power;
 #[cfg(windows)]
 pub mod session;
+pub mod system_paths;
 
 #[cfg(windows)]
 pub use platform::WinPlatform;

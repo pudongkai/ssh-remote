@@ -31,6 +31,10 @@ enum Command {
         /// Log to stderr instead of sshr-host.log in the log directory (socket mode).
         #[arg(long)]
         log_stderr: bool,
+        /// Listen on the machine-wide pipe for administrators (started by the system service).
+        #[cfg(windows)]
+        #[arg(long, hide = true)]
+        system: bool,
     },
     /// Forward stdin/stdout to the running service (invoked through ssh).
     Bridge,
@@ -58,6 +62,7 @@ pub fn main(program: &[&str], args: Vec<OsString>) -> ExitCode {
     };
     match run(command, service_prefix) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.is::<bridge::Explained>() => ExitCode::FAILURE,
         Err(e) => {
             tracing::error!(error = format!("{e:#}"), "exiting");
             ExitCode::FAILURE
@@ -67,7 +72,13 @@ pub fn main(program: &[&str], args: Vec<OsString>) -> ExitCode {
 
 fn run(command: Command, service_prefix: &[&str]) -> Result<()> {
     match command {
-        Command::Serve { stdio, fake_capture, log_stderr } => {
+        Command::Serve {
+            stdio,
+            fake_capture,
+            log_stderr,
+            #[cfg(windows)]
+            system,
+        } => {
             init_serve_logging(stdio || log_stderr);
             #[cfg(windows)]
             crate::windows::dpi::set_per_monitor_v2();
@@ -78,13 +89,17 @@ fn run(command: Command, service_prefix: &[&str]) -> Result<()> {
                 // The service's own TCC state can differ from what `check` reports in a terminal.
                 let perms = platform.permissions();
                 tracing::info!(screen = perms.screen, accessibility = perms.accessibility, "permissions at startup");
-                server::serve_socket(&server::endpoint()?, platform)
+                #[cfg(windows)]
+                let channel = if system { server::Channel::system() } else { server::Channel::user()? };
+                #[cfg(not(windows))]
+                let channel = server::Channel::user()?;
+                server::serve_socket(&channel, platform)
             }
         }
         Command::Bridge => {
             // stderr travels back over ssh; keep it quiet unless something is wrong.
             logging::init_stderr("warn");
-            bridge::run_bridge(&server::endpoint()?)
+            bridge::run_bridge(&bridge::channel()?)
         }
         Command::Check => {
             logging::init_stderr("warn");
