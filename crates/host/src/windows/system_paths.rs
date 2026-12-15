@@ -40,19 +40,26 @@ impl SystemDirs {
     }
 }
 
-/// Whether the system service is registered. Opening it for status queries
-/// is allowed to every user; any failure counts as not installed.
+/// Whether the system service is registered. Only "service does not exist"
+/// counts as not installed: a user without the right to query it (e.g. an
+/// ssh network logon) still must not fall back to their own pipe.
 #[cfg(windows)]
 pub fn system_service_installed() -> bool {
     use windows_service::service::ServiceAccess;
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
     let opened = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .and_then(|manager| manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS));
+    /// `ERROR_SERVICE_DOES_NOT_EXIST`.
+    const NO_SUCH_SERVICE: i32 = 1060;
     match opened {
         Ok(_) => true,
-        Err(e) => {
-            tracing::debug!(service = SERVICE_NAME, error = ?e, "system service not found");
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(NO_SUCH_SERVICE) => {
+            tracing::debug!(service = SERVICE_NAME, "system service not installed");
             false
+        }
+        Err(e) => {
+            tracing::warn!(service = SERVICE_NAME, error = ?e, "cannot query system service, assuming it is installed");
+            true
         }
     }
 }

@@ -1,6 +1,6 @@
 # Windows 被控端 SYSTEM 服务技术方案
 
-开发状态: TODO
+开发状态: RUNNING
 方案评审: 通过（2026-12-15）
 需求来源: 对话需求（被控端改成和 UU 远程一样的 SYSTEM 服务架构，UAC 窗口和锁屏界面也能远程看到、远程操作，包括远程输入密码解锁）
 作者: Claude　　日期: 2026-12-15
@@ -267,14 +267,15 @@ Windows 的检查项：
 
 ## 8. 开发计划
 
-- [ ] 阶段1：系统管道与身份核验
+- [x] 阶段1：系统管道与身份核验
   - 涉及模块：crates/proto（src/local_ipc/windows.rs、src/local_ipc/mod.rs、Cargo.toml）、crates/host（src/windows/system_paths.rs 新建、src/windows/mod.rs、src/server.rs、src/bridge.rs、src/cli.rs、Cargo.toml）
   - 依赖：无
   - 验证方式：独立
   - 内容：`system_host_endpoint`；`PipeSecurity::system`；`LocalListener::bind_system`（accept 时检查管理员组）；`LocalStream::connect_system`（以 `GENERIC_READ | FILE_WRITE_DATA` 打开，核对所有者为 SYSTEM）；`system_paths.rs`（服务名、Program Files / ProgramData 路径、`system_service_installed`，加 `windows-service` 依赖）；`serve --system` 参数（使用系统管道）；`bridge` 按 4.4.4 选择管道、重试和中文提示。单元测试覆盖 SDDL 字符串
   - 完成标准：`cargo test -p sshr-proto -p sshr-host` 通过；CI 打包（Windows 编译）通过
+  - 验证：macOS `cargo test -p sshr-proto -p sshr-host`、`cargo clippy -p sshr-proto -p sshr-host --all-targets -- -D warnings` 通过；CI 打包 49479446077 通过；独立验证后修正：服务是否安装只认“服务不存在”（查询被拒也算已安装）、读管道所有者失败按身份不符处理、提示带账户名；`paths::known_folder` 改为公开供 host 复用；改动 local_ipc/windows.rs、local_ipc/mod.rs、paths.rs、host windows/system_paths.rs、server.rs、bridge.rs、cli.rs
 
-- [ ] 阶段2：系统服务与工作进程看护
+- [~] 阶段2：系统服务与工作进程看护
   - 涉及模块：crates/host（src/windows/service/mod.rs 新建、src/windows/service/spawn.rs 新建、src/windows/mod.rs、src/cli.rs、src/logging.rs、Cargo.toml：windows 特性加 `Win32_System_JobObjects`、`Win32_System_Environment`）
   - 依赖：阶段1
   - 验证方式：独立

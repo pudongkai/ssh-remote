@@ -169,12 +169,16 @@ mod system_pipe {
     pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
     pub(super) const RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
-    // Win32 error codes as `io::Error::raw_os_error` reports them.
+    // Win32 error codes as `io::Error::raw_os_error` reports them, kept as
+    // plain numbers so the hint logic is testable on every OS.
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_PIPE_BUSY: i32 = 231;
 
-    const ADMIN_ONLY: &str = "sshr: 被控端只允许本机管理员账户连接，当前账户不是管理员。";
+    fn admin_only() -> String {
+        let account = std::env::var("USERNAME").unwrap_or_default();
+        format!("sshr: 被控端只允许本机管理员账户连接，当前账户 {account} 不是管理员。")
+    }
 
     /// Whether connecting may succeed later: the pipe does not exist yet or
     /// all its instances are busy.
@@ -190,7 +194,7 @@ mod system_pipe {
             return Some(format!("sshr: 被控端服务没有运行（系统服务 {SERVICE_NAME} 已安装，但 {secs} 秒内没有连上）。"));
         }
         if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
-            return Some(ADMIN_ONLY.into());
+            return Some(admin_only());
         }
         if e.kind() == io::ErrorKind::PermissionDenied {
             return Some("sshr: 被控端管道的所有者不是 SYSTEM，可能有其他程序冒充被控端，已拒绝连接。".into());
@@ -201,11 +205,11 @@ mod system_pipe {
     /// What to tell the controller when the host closed the connection
     /// before replying. The host turns away clients that are not
     /// administrators; `is_admin` is this process's own answer to that check.
-    pub(super) fn rejected_hint(is_admin: Option<bool>) -> &'static str {
+    pub(super) fn rejected_hint(is_admin: Option<bool>) -> String {
         match is_admin {
-            Some(false) => ADMIN_ONLY,
-            Some(true) => "sshr: 被控端连上后立即断开了连接，可能正在重启，请稍后重试。",
-            None => "sshr: 被控端连上后立即断开了连接：被控端只允许本机管理员账户连接，当前账户可能不是管理员；也可能是被控端正在重启，请稍后重试。",
+            Some(false) => admin_only(),
+            Some(true) => "sshr: 被控端连上后立即断开了连接，可能正在重启，请稍后重试。".into(),
+            None => "sshr: 被控端连上后立即断开了连接：被控端只允许本机管理员账户连接，当前账户可能不是管理员；也可能是被控端正在重启，请稍后重试。".into(),
         }
     }
 
@@ -248,7 +252,7 @@ mod system_pipe {
             if closed_without_reply(&ends) {
                 tracing::warn!(%endpoint, "host closed the connection before replying");
                 let is_admin = local_ipc::is_administrator().ok();
-                return Err(explain(rejected_hint(is_admin)));
+                return Err(explain(&rejected_hint(is_admin)));
             }
             Ok(())
         }
@@ -309,7 +313,7 @@ mod tests {
 
     #[test]
     fn rejection_hint_follows_the_local_admin_check() {
-        assert!(rejected_hint(Some(false)).contains("当前账户不是管理员"));
+        assert!(rejected_hint(Some(false)).contains("不是管理员"));
         assert!(rejected_hint(Some(true)).contains("重启"));
         let unknown = rejected_hint(None);
         assert!(unknown.contains("管理员") && unknown.contains("重启"), "{unknown}");

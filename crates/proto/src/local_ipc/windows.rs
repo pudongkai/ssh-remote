@@ -531,7 +531,7 @@ fn check_owner_is_system(pipe: &OwnedHandle, endpoint: &Endpoint) -> io::Result<
             Some(&mut sd),
         )
     };
-    status.ok().map_err(io_error)?;
+    status.ok().map_err(|e| wrong_user_error(format!("cannot read the pipe owner: {}", io_error(e))))?;
     let _descriptor = LocalDescriptor(sd);
     let system = WellKnownSid::new(WinLocalSystemSid)?;
     // SAFETY: both SIDs are valid while `_descriptor` and `system` live.
