@@ -12,6 +12,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::caps_lock::{caps_lock_on, CapsLockSync};
 use crate::decode::FrameSlot;
 use crate::aspect;
 use crate::geometry::{fit_size, to_remote};
@@ -47,6 +48,7 @@ pub struct SessionView {
     modifiers: ModifiersState,
     /// When Alt+F4 was last pressed, which Windows turns into a close request.
     alt_f4_at: Option<Instant>,
+    caps_lock: CapsLockSync,
 }
 
 /// What the window opens with.
@@ -84,6 +86,7 @@ impl SessionView {
             swap_modifiers,
             modifiers: ModifiersState::empty(),
             alt_f4_at: None,
+            caps_lock: CapsLockSync::default(),
         };
         view.update_title();
         Ok(view)
@@ -99,6 +102,7 @@ impl SessionView {
 
     /// Handles an event of this window. Returns false once the user closed it.
     pub fn window_event(&mut self, event: WindowEvent) -> bool {
+        self.sync_caps_lock(&event);
         match event {
             WindowEvent::CloseRequested => return self.close_was_alt_f4(),
             WindowEvent::Resized(size) => {
@@ -180,6 +184,18 @@ impl SessionView {
         }
         if let Some(msg) = key_message(event) {
             self.send(self.swap_key(msg));
+        }
+    }
+
+    /// Sends a Caps Lock change that winit did not report (see `caps_lock`).
+    /// Runs before the event itself, so the change reaches the remote ahead
+    /// of the key typed after it.
+    fn sync_caps_lock(&mut self, event: &WindowEvent) {
+        let Some(on) = caps_lock_on() else { return };
+        if matches!(event, WindowEvent::Focused(true)) || !self.window.has_focus() {
+            self.caps_lock.reset(on);
+        } else if let Some(msg) = self.caps_lock.update(on) {
+            self.send(msg);
         }
     }
 

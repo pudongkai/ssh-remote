@@ -10,6 +10,7 @@ mod app;
 mod askpass;
 mod aspect;
 mod banner;
+mod caps_lock;
 mod cli;
 mod decode;
 mod egui_window;
