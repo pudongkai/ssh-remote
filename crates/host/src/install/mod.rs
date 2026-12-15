@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 
 #[cfg(target_os = "macos")]
 pub use macos::*;
-pub use windows::{render_task_xml, task_name};
+pub use windows::{render_task_xml, task_name, SystemServiceNeedsAdmin, NEEDS_ADMIN_EXIT};
 #[cfg(windows)]
 pub use windows::{
     account_is_admin, install, installed_exe, installed_version, service_outdated, service_running,

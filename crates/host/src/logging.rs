@@ -14,14 +14,13 @@ pub fn default_log_file() -> Option<PathBuf> {
 }
 
 /// Log file `name` in the system service's log directory
-/// (`%ProgramData%\SSHRemote\logs`), which is created with its protected
-/// DACL when missing; `None` when that fails.
+/// (`%ProgramData%\SSHRemote\logs`), after `prepare_system_dirs` made it
+/// and its parent trusted and protected; `None` when that fails.
 #[cfg(windows)]
 pub fn system_log_file(name: &str) -> Option<PathBuf> {
-    use crate::windows::system_paths::{create_protected_dir, LOG_DIR_SDDL};
-    use crate::windows::system_paths::SystemDirs;
+    use crate::windows::system_paths::{prepare_system_dirs, SystemDirs};
     let dir = SystemDirs::current().map_err(anyhow::Error::from).and_then(|dirs| {
-        create_protected_dir(&dirs.log, LOG_DIR_SDDL)?;
+        prepare_system_dirs(&dirs)?;
         Ok(dirs.log)
     });
     match dir {

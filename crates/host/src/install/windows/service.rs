@@ -17,18 +17,21 @@ use sshr_proto::{paths, process};
 use windows::core::PWSTR;
 use windows::Win32::System::WindowsProgramming::GetUserNameW;
 
-use super::{elevate, is_transient_location, render_task_xml, service_exe, system_service, task_name};
+use super::{
+    elevate, is_transient_location, render_task_xml, service_exe, system_service, task_name, SystemServiceNeedsAdmin,
+};
 use crate::install::{output_text, remove_file_if_present};
 use crate::server;
 use crate::windows::system_paths::{system_service_installed, SystemDirs};
 
 /// How long an ended task may take to close its pipe.
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const TASK_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// A service that crashes right after start would pass one check, so the
 /// pipe must still accept connections after this long.
 const STABLE_AFTER: Duration = Duration::from_secs(1);
-const POLL: Duration = Duration::from_millis(200);
+/// Interval between checks of a pipe.
+const PIPE_POLL: Duration = Duration::from_millis(200);
 
 /// Files and names the task uses.
 #[derive(Debug, Clone)]
@@ -75,7 +78,7 @@ pub fn install(service_prefix: &[&str]) -> Result<()> {
         return Ok(());
     }
     if system_service_installed() {
-        bail!("本机已安装 SSHRemote 系统服务，只有管理员账户能更新它；被控端也只允许管理员账户连接。");
+        return Err(SystemServiceNeedsAdmin.into());
     }
     install_task(service_prefix)
 }
@@ -205,12 +208,12 @@ fn write_task_xml(layout: &Layout, args: &[&str]) -> Result<()> {
 }
 
 fn wait_stopped(endpoint: &Endpoint) -> Result<()> {
-    let deadline = Instant::now() + STOP_TIMEOUT;
+    let deadline = Instant::now() + TASK_STOP_TIMEOUT;
     while local_ipc::endpoint_exists(endpoint) {
         if Instant::now() >= deadline {
             bail!("另一个被控服务仍在运行（{endpoint}），可能不是由计划任务启动的；请先结束它再试。");
         }
-        thread::sleep(POLL);
+        thread::sleep(PIPE_POLL);
     }
     Ok(())
 }
@@ -229,7 +232,7 @@ pub(super) fn wait_running(pipe_open: impl Fn() -> bool, hint: &str) -> Result<(
             }
             bail!("被控服务启动后很快退出了；{hint}");
         }
-        thread::sleep(POLL);
+        thread::sleep(PIPE_POLL);
     }
     bail!("被控服务在 {} 秒内没有启动；{hint}", START_TIMEOUT.as_secs())
 }

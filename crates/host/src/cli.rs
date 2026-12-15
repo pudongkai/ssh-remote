@@ -69,11 +69,22 @@ pub fn main(program: &[&str], args: Vec<OsString>) -> ExitCode {
     };
     match run(command, service_prefix) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) if e.is::<bridge::Explained>() => ExitCode::FAILURE,
         Err(e) => {
-            tracing::error!(error = format!("{e:#}"), "exiting");
-            ExitCode::FAILURE
+            if !e.is::<bridge::Explained>() {
+                tracing::error!(error = format!("{e:#}"), "exiting");
+            }
+            ExitCode::from(failure_status(&e))
         }
+    }
+}
+
+/// Exit status for a failed command: `NEEDS_ADMIN_EXIT` when only an
+/// administrator can update the system service, 1 otherwise.
+fn failure_status(e: &anyhow::Error) -> u8 {
+    if e.is::<crate::install::SystemServiceNeedsAdmin>() {
+        crate::install::NEEDS_ADMIN_EXIT
+    } else {
+        1
     }
 }
 
@@ -285,4 +296,19 @@ fn windows_version() -> Option<String> {
     let text = String::from_utf8_lossy(&out.stdout);
     let version = text.split(|c: char| !(c.is_ascii_digit() || c == '.')).find(|w| w.matches('.').count() >= 2)?;
     Some(format!("Windows {version}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::install::{SystemServiceNeedsAdmin, NEEDS_ADMIN_EXIT};
+
+    #[test]
+    fn refused_system_service_update_has_its_own_exit_status() {
+        assert_eq!(failure_status(&anyhow::Error::new(SystemServiceNeedsAdmin)), NEEDS_ADMIN_EXIT);
+        assert_eq!(failure_status(&anyhow::Error::new(SystemServiceNeedsAdmin).context("install")), NEEDS_ADMIN_EXIT);
+        assert_eq!(failure_status(&anyhow::anyhow!("other")), 1);
+        assert_eq!(failure_status(&anyhow::Error::new(bridge::Explained)), 1);
+        assert_ne!(NEEDS_ADMIN_EXIT, 1);
+    }
 }

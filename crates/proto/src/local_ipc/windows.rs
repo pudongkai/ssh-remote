@@ -13,7 +13,7 @@
 //! side by side.
 
 use std::io::{self, Read, Write};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,12 +25,13 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_KERNEL_OBJECT,
+    SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
 };
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, RevertToSelf, TokenUser,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, IsWellKnownSid, RevertToSelf,
+    SetKernelObjectSecurity, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, DACL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -492,6 +493,18 @@ impl SecurityDescriptor {
         Ok(SecurityDescriptor(LocalDescriptor(sd)))
     }
 
+    /// Sets the owner and DACL of this descriptor on the object behind
+    /// `handle`, opened with `WRITE_OWNER | WRITE_DAC`. The descriptor must
+    /// name an owner. A DACL marked protected (`D:P`) drops inherited
+    /// entries. Existing children of a directory are left alone.
+    pub fn apply(&self, handle: BorrowedHandle<'_>) -> io::Result<()> {
+        let sd = self.0 .0;
+        let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        // SAFETY: `sd` is a valid descriptor while `self` lives; the call
+        // copies what it needs.
+        unsafe { SetKernelObjectSecurity(HANDLE(handle.as_raw_handle()), info, sd) }.map_err(io_error)
+    }
+
     /// Attributes pointing at this descriptor; valid while it lives.
     pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
@@ -517,31 +530,57 @@ impl Drop for LocalDescriptor {
 
 /// Fails with `PermissionDenied` unless LocalSystem owns `pipe`.
 fn check_owner_is_system(pipe: &OwnedHandle, endpoint: &Endpoint) -> io::Result<()> {
-    let mut owner = PSID::default();
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: valid handle opened with READ_CONTROL and valid out-pointers;
-    // `owner` points into `sd`, which `_descriptor` frees after the last use.
-    let status = unsafe {
-        GetSecurityInfo(
-            raw(pipe),
-            SE_KERNEL_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            None,
-            None,
-            Some(&mut sd),
-        )
-    };
-    status.ok().map_err(|e| wrong_user_error(format!("cannot read the pipe owner: {}", io_error(e))))?;
-    let _descriptor = LocalDescriptor(sd);
-    let system = WellKnownSid::new(WinLocalSystemSid)?;
-    // SAFETY: both SIDs are valid while `_descriptor` and `system` live.
-    if unsafe { EqualSid(owner, system.psid()) }.is_ok() {
+    let owner = ObjectOwner::of_handle(pipe.as_handle(), SE_KERNEL_OBJECT)
+        .map_err(|e| wrong_user_error(format!("cannot read the pipe owner: {e}")))?;
+    if owner.is_any(&[WinLocalSystemSid]) {
         return Ok(());
     }
-    let sid = sid_to_string(owner).unwrap_or_else(|_| "?".into());
-    Err(wrong_user_error(format!("{endpoint} is owned by {sid}, not by SYSTEM")))
+    Err(wrong_user_error(format!("{endpoint} is owned by {}, not by SYSTEM", owner.sid_string())))
+}
+
+/// The owner of a securable object, read through an open handle, so it
+/// describes the object the handle refers to rather than whatever a path
+/// leads to later.
+pub struct ObjectOwner {
+    sid: PSID,
+    /// Holds the memory `sid` points into.
+    _descriptor: LocalDescriptor,
+}
+
+impl ObjectOwner {
+    /// `handle` must be opened with `READ_CONTROL`; `kind` is e.g.
+    /// `SE_KERNEL_OBJECT` for a pipe or `SE_FILE_OBJECT` for a file or directory.
+    pub fn of_handle(handle: BorrowedHandle<'_>, kind: SE_OBJECT_TYPE) -> io::Result<ObjectOwner> {
+        let mut sid = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: valid handle and out-pointers; `sid` points into `sd`, which
+        // `_descriptor` frees once the owner is dropped.
+        let status = unsafe {
+            GetSecurityInfo(
+                HANDLE(handle.as_raw_handle()),
+                kind,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut sid),
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            )
+        };
+        status.ok().map_err(io_error)?;
+        Ok(ObjectOwner { sid, _descriptor: LocalDescriptor(sd) })
+    }
+
+    /// Whether the owner is one of the well-known SIDs `kinds`.
+    pub fn is_any(&self, kinds: &[WELL_KNOWN_SID_TYPE]) -> bool {
+        // SAFETY: `sid` is valid while `_descriptor` lives.
+        kinds.iter().any(|&kind| unsafe { IsWellKnownSid(self.sid, kind) }.as_bool())
+    }
+
+    /// String form (`S-1-5-...`) of the owner, `?` when it cannot be converted.
+    pub fn sid_string(&self) -> String {
+        sid_to_string(self.sid).unwrap_or_else(|_| "?".into())
+    }
 }
 
 // ---------------------------------------------------------------------------

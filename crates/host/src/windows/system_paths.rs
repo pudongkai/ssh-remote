@@ -69,29 +69,137 @@ pub fn is_missing_service(e: &windows_service::Error) -> bool {
     matches!(e, windows_service::Error::Winapi(e) if e.raw_os_error() == Some(NO_SUCH_SERVICE))
 }
 
-/// Protected DACL of the system log directory: SYSTEM and Administrators
-/// have full control, Users may only read, so nobody else can create or
-/// replace log files in it.
-pub const LOG_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)";
+/// Security of the system data and log directories: owned by
+/// Administrators, with a protected DACL in which SYSTEM and Administrators
+/// have full control and Users may only read, so nobody else can create,
+/// replace or link entries in them. Files and folders created inside inherit it.
+pub const SYSTEM_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)";
 
-/// Creates `dir` (and its parents) unless it exists; `dir` itself gets the
-/// security descriptor `sddl`, so no inherited entry lets others in.
+/// How often a directory that keeps being replaced is removed and created
+/// again before giving up.
+#[cfg_attr(not(windows), allow(dead_code))]
+const PROTECT_ATTEMPTS: usize = 3;
+
+/// Prepares the data and log directories, run by an elevated administrator
+/// or by SYSTEM. `%ProgramData%` lets every user create folders, so either
+/// directory being a link, not a directory, unreadable or owned by anyone but
+/// SYSTEM or Administrators means someone else made it: it is removed
+/// without following links and created again. Each one then gets
+/// `SYSTEM_DIR_SDDL`, set through a handle to the checked directory.
 #[cfg(windows)]
-pub fn create_protected_dir(dir: &Path, sddl: &str) -> anyhow::Result<()> {
+pub fn prepare_system_dirs(dirs: &SystemDirs) -> anyhow::Result<()> {
+    protect_dir(&dirs.data)?;
+    protect_dir(&dirs.log)
+}
+
+/// A directory found at a path, opened without following links.
+#[cfg(windows)]
+enum Found {
+    Missing,
+    Trusted(std::os::windows::io::OwnedHandle),
+    Untrusted(String),
+}
+
+/// Makes `dir`, whose parent must exist, a trusted directory with `SYSTEM_DIR_SDDL`.
+#[cfg(windows)]
+fn protect_dir(dir: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
+    use std::os::windows::io::AsHandle;
     use sshr_proto::local_ipc::SecurityDescriptor;
+
+    let descriptor = SecurityDescriptor::from_sddl(SYSTEM_DIR_SDDL).context("invalid SYSTEM_DIR_SDDL")?;
+    for _ in 0..PROTECT_ATTEMPTS {
+        match open_dir(dir)? {
+            Found::Missing => create_dir(dir, &descriptor)?,
+            Found::Untrusted(reason) => {
+                tracing::warn!(dir = %dir.display(), reason, "directory not created by an administrator, removing it");
+                remove_untrusted(dir)?;
+            }
+            Found::Trusted(handle) => {
+                descriptor
+                    .apply(handle.as_handle())
+                    .with_context(|| format!("set the permissions of {}", dir.display()))?;
+                tracing::info!(dir = %dir.display(), "directory ready with protected permissions");
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("{} keeps being replaced by someone else", dir.display())
+}
+
+/// Opens `dir` itself, also when it is a link, with the rights to read its
+/// owner and replace its owner and DACL, and tells whether it can be trusted.
+#[cfg(windows)]
+fn open_dir(dir: &Path) -> anyhow::Result<Found> {
+    use anyhow::Context;
+    use sshr_proto::win_str::to_wide;
+    use std::os::windows::io::FromRawHandle;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    };
+
+    let path = to_wide(dir);
+    let access = READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES;
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // Backup semantics opens a directory; open-reparse-point opens a link
+    // or junction itself instead of its target.
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    // SAFETY: `path` is NUL-terminated and outlives the call.
+    let opened = unsafe { CreateFileW(PCWSTR(path.as_ptr()), access.0, share, None, OPEN_EXISTING, flags, None) };
+    let handle = match opened {
+        Ok(handle) => handle,
+        Err(e) if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].iter().any(|c| e.code() == c.to_hresult()) => {
+            return Ok(Found::Missing)
+        }
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return Ok(Found::Untrusted(format!("cannot open it: {e}"))),
+        Err(e) => return Err(e).with_context(|| format!("open {}", dir.display())),
+    };
+    // SAFETY: a fresh handle nothing else owns.
+    let handle = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle.0) };
+    check_opened_dir(handle).with_context(|| format!("inspect {}", dir.display()))
+}
+
+/// Whether the opened entry is a real directory owned by SYSTEM or Administrators.
+#[cfg(windows)]
+fn check_opened_dir(handle: std::os::windows::io::OwnedHandle) -> anyhow::Result<Found> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use sshr_proto::local_ipc::ObjectOwner;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::Authorization::SE_FILE_OBJECT;
+    use windows::Win32::Security::{WinBuiltinAdministratorsSid, WinLocalSystemSid};
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: valid handle and out-pointer.
+    unsafe { GetFileInformationByHandle(HANDLE(handle.as_raw_handle()), &mut info) }?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Ok(Found::Untrusted("it is a link or junction".into()));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return Ok(Found::Untrusted("it is not a directory".into()));
+    }
+    let owner = ObjectOwner::of_handle(handle.as_handle(), SE_FILE_OBJECT)?;
+    if owner.is_any(&[WinLocalSystemSid, WinBuiltinAdministratorsSid]) {
+        return Ok(Found::Trusted(handle));
+    }
+    Ok(Found::Untrusted(format!("it is owned by {}", owner.sid_string())))
+}
+
+/// Creates `dir` with `descriptor`; one created meanwhile by someone else
+/// is left for the next check.
+#[cfg(windows)]
+fn create_dir(dir: &Path, descriptor: &sshr_proto::local_ipc::SecurityDescriptor) -> anyhow::Result<()> {
+    use anyhow::Context;
     use sshr_proto::win_str::to_wide;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
     use windows::Win32::Storage::FileSystem::CreateDirectoryW;
 
-    if dir.is_dir() {
-        return Ok(());
-    }
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
-    let descriptor = SecurityDescriptor::from_sddl(sddl).with_context(|| format!("invalid SDDL {sddl}"))?;
     let attributes = descriptor.attributes();
     let path = to_wide(dir);
     // SAFETY: `path` is NUL-terminated; `attributes` points into `descriptor`, alive for the call.
@@ -105,40 +213,14 @@ pub fn create_protected_dir(dir: &Path, sddl: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Prepares the log directory for the service, run by an administrator.
-/// `%ProgramData%` lets every user create folders, so a data or log directory
-/// that is a link or not owned by SYSTEM or Administrators was made by
-/// someone else and is removed with its contents; the log directory then
-/// gets `LOG_DIR_SDDL` again, also when it already existed.
-#[cfg(windows)]
-pub fn prepare_log_dir(dirs: &SystemDirs) -> anyhow::Result<()> {
-    for dir in [&dirs.data, &dirs.log] {
-        if !trusted_dir(dir)? {
-            tracing::warn!(dir = %dir.display(), "directory not created by an administrator, removing it");
-            remove_untrusted(dir)?;
-            break;
-        }
-    }
-    create_protected_dir(&dirs.log, LOG_DIR_SDDL)?;
-    reset_dacl(&dirs.log, LOG_DIR_SDDL)
-}
-
-/// Whether `dir` is missing, or a real directory owned by SYSTEM or Administrators.
-#[cfg(windows)]
-fn trusted_dir(dir: &Path) -> anyhow::Result<bool> {
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(e) => Err(anyhow::Error::new(e).context(format!("inspect {}", dir.display()))),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Ok(false),
-        Ok(_) => owned_by_system_or_admins(dir),
-    }
-}
-
 /// Removes `path` without following it when it is a link or junction.
 #[cfg(windows)]
 fn remove_untrusted(path: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
-    let meta = std::fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+    let meta = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        other => other.with_context(|| format!("inspect {}", path.display()))?,
+    };
     let removed = if meta.file_type().is_symlink() {
         std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path))
     } else if meta.is_dir() {
@@ -146,59 +228,8 @@ fn remove_untrusted(path: &Path) -> anyhow::Result<()> {
     } else {
         std::fs::remove_file(path)
     };
-    removed.with_context(|| format!("remove {}", path.display()))
-}
-
-#[cfg(windows)]
-fn owned_by_system_or_admins(path: &Path) -> anyhow::Result<bool> {
-    use anyhow::Context;
-    use sshr_proto::win_str::to_wide;
-    use windows::core::{BOOL, PCWSTR};
-    use windows::Win32::Security::{
-        GetFileSecurityW, GetSecurityDescriptorOwner, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    };
-
-    let name = to_wide(path);
-    let mut needed = 0u32;
-    // SAFETY: a size query without a buffer; `name` is NUL-terminated.
-    let _ = unsafe { GetFileSecurityW(PCWSTR(name.as_ptr()), OWNER_SECURITY_INFORMATION.0, None, 0, &mut needed) };
-    if needed == 0 {
-        anyhow::bail!("cannot read the owner of {}: {}", path.display(), std::io::Error::last_os_error());
-    }
-    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
-    let sd = PSECURITY_DESCRIPTOR(buf.as_mut_ptr().cast());
-    // SAFETY: `buf` holds `needed` bytes, aligned for a security descriptor.
-    unsafe { GetFileSecurityW(PCWSTR(name.as_ptr()), OWNER_SECURITY_INFORMATION.0, Some(sd), needed, &mut needed) }
-        .ok()
-        .with_context(|| format!("read the owner of {}", path.display()))?;
-    let mut owner = PSID::default();
-    let mut defaulted = BOOL::default();
-    // SAFETY: `sd` is the descriptor read above; `owner` points into `buf`.
-    unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) }.context("GetSecurityDescriptorOwner")?;
-    // SAFETY: `owner` is a valid SID while `buf` lives.
-    let trusted = unsafe { IsWellKnownSid(owner, WinLocalSystemSid).as_bool() || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool() };
-    Ok(trusted)
-}
-
-/// Replaces the DACL of `path` with the protected DACL of `sddl`.
-#[cfg(windows)]
-fn reset_dacl(path: &Path, sddl: &str) -> anyhow::Result<()> {
-    use anyhow::Context;
-    use sshr_proto::local_ipc::SecurityDescriptor;
-    use sshr_proto::win_str::to_wide;
-    use windows::core::PCWSTR;
-    use windows::Win32::Security::{SetFileSecurityW, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
-
-    let descriptor = SecurityDescriptor::from_sddl(sddl).with_context(|| format!("invalid SDDL {sddl}"))?;
-    let sd = PSECURITY_DESCRIPTOR(descriptor.attributes().lpSecurityDescriptor);
-    let name = to_wide(path);
-    // The descriptor's DACL is marked protected (`D:P`), so inherited entries are dropped.
-    // SAFETY: `name` is NUL-terminated; `sd` points into `descriptor`, alive for the call.
-    unsafe { SetFileSecurityW(PCWSTR(name.as_ptr()), DACL_SECURITY_INFORMATION, sd) }
-        .ok()
-        .with_context(|| format!("set the permissions of {}", path.display()))?;
-    tracing::info!(dir = %path.display(), "reset directory permissions");
+    removed.with_context(|| format!("remove {}", path.display()))?;
+    tracing::info!(path = %path.display(), "removed untrusted entry");
     Ok(())
 }
 
@@ -212,6 +243,15 @@ mod tests {
         assert_eq!(dirs.install, Path::new("C:/Program Files").join("SSHRemote"));
         assert_eq!(dirs.data, Path::new("C:/ProgramData").join("SSHRemote"));
         assert_eq!(dirs.log, Path::new("C:/ProgramData").join("SSHRemote").join("logs"));
+    }
+
+    #[test]
+    fn system_dirs_belong_to_administrators_and_only_admit_reading() {
+        assert!(SYSTEM_DIR_SDDL.starts_with("O:BAD:P("), "{SYSTEM_DIR_SDDL}");
+        for ace in ["(A;OICI;FA;;;SY)", "(A;OICI;FA;;;BA)", "(A;OICI;FR;;;BU)"] {
+            assert!(SYSTEM_DIR_SDDL.contains(ace), "{ace}");
+        }
+        assert_eq!(SYSTEM_DIR_SDDL.matches("(A;").count(), 3);
     }
 
     #[cfg(windows)]

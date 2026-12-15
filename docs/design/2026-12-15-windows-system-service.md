@@ -88,7 +88,7 @@ UU 远程、TeamViewer、RustDesk 的做法是：一个以 SYSTEM 运行在会�
    └─ 在控制台会话里以 SYSTEM 令牌拉起并看护工作进程：
         "C:\Program Files\SSHRemote\sshr.exe" host serve --system
           ├─ 监听系统管道，只接受本机管理员组的账户
-          ├─ 抓屏线程、注入线程（含唤醒屏幕）都跟随输入桌面（Default ↔ Winlogon）
+          ├─ 抓屏线程、注入线程、保持亮屏线程（唤醒屏幕）都跟随输入桌面（Default ↔ Winlogon）
           └─ 其余（编码、剪贴板、会话替换）沿用现有代码
 ```
 
@@ -164,7 +164,7 @@ UU 远程、TeamViewer、RustDesk 的做法是：一个以 SYSTEM 运行在会�
 - 新增 `windows/desktop.rs::InputDesktop`：`attach()` 用 `OpenInputDesktop(0, false, GENERIC_ALL)` 打开当前输入桌面，`SetThreadDesktop` 切过去，记下名字（`Default` / `Winlogon` / `Screen-saver`）；`changed()` 用 `input_desktop_name()` 比较名字是否变了。切换时关闭旧句柄。
 - **抓屏线程**：每次（重新）建复制前先 `attach()`。`DXGI_ERROR_ACCESS_LOST`、`E_ACCESSDENIED` 时先 `attach()` 再重建，失败间隔沿用 `retry_delay`。输入桌面切换后旧复制会报 `ACCESS_LOST`，自然走这条路。`attach()` 本身失败（计划任务模式打不开 Winlogon 桌面）时照旧发 `CaptureBlocked`。
 - **注入线程**：`WinInjector` 改为把事件送进自己的 `sendinput` 线程（有界通道），该线程注入前检查 `changed()`，变了就 `attach()`；`SendInput` 返回值小于请求数时 `attach()` 后重试一次。会话线程不再直接调 `SendInput`。
-- **唤醒屏幕**：`power::wake_display` 的零距离鼠标移动也通过注入线程发送，锁屏且屏幕已熄灭时才能在 Winlogon 桌面上唤醒屏幕；`keep_display_awake` 的 `SetThreadExecutionState` 不受桌面影响，不改。
+- **唤醒屏幕**：`power::wake_display` 的零距离鼠标移动改由保持亮屏的线程发送（该线程没有窗口，发送前临时切到输入桌面；`keep_display_awake` 调用时注入器还没创建，所以不走注入线程），锁屏且屏幕已熄灭时才能在 Winlogon 桌面上唤醒屏幕；`keep_display_awake` 的 `SetThreadExecutionState` 不受桌面影响，不改。
 - **剪贴板**：线程有消息窗口，不能切桌面，留在 `Default` 桌面。安全桌面上不同步剪贴板，本来也没有用处。
 - **权限检查**：`permissions()` 不改（工作进程在控制台会话里，`on_console` 本来就成立）。
 
@@ -184,12 +184,14 @@ UU 远程、TeamViewer、RustDesk 的做法是：一个以 SYSTEM 运行在会�
 `host install`（管理员；未提权时先通过 `elevate::run_elevated` 以管理员身份重跑）：
 
 1. 检查本程序不在临时目录（沿用 `check_install_location`）。复制源固定为本程序所在目录下的 `sshr.exe`（`WINDOWS_CONSOLE_EXE`），不论当前运行的是 `sshr.exe` 还是 `SSHRemote.exe`。
-2. 若服务存在：`ControlService(STOP)`，轮询 `QueryServiceStatus` 直到 `SERVICE_STOPPED`（最多 10 秒），确保服务进程不再占用 Program Files 里的 `sshr.exe`。
+2. 若服务存在：正在启动（`START_PENDING`）时先等它启动完，再 `ControlService(STOP)`，轮询 `QueryServiceStatus` 直到 `SERVICE_STOPPED`（各最多 10 秒），确保服务进程不再占用 Program Files 里的 `sshr.exe`。
 3. 创建 `%ProgramFiles%\SSHRemote`，把 `sshr.exe` 复制到临时名再改名为 `sshr.exe`，避免半截文件。
-4. 创建日志目录并设置 4.2 的 DACL。
+4. 准备 `%ProgramData%\SSHRemote` 和其下的 `logs`（服务和工作进程启动时也走同一个函数 `prepare_system_dirs`）：用 `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` 打开目录本身（不跟随链接），是链接、不是目录、打不开或所有者不是 SYSTEM / Administrators 的，说明是别人建的，不跟随链接删掉后重建；然后在这个句柄上把所有者设为 Administrators、DACL 设为 4.2 的受保护 DACL（带 OICI 继承，`SetKernelObjectSecurity`，不改动已有子项）。两层目录都受保护后，普通用户无法在里面建目录或换成链接。
 5. `CreateServiceW` 或 `ChangeServiceConfigW`：`SERVICE_WIN32_OWN_PROCESS`、`SERVICE_AUTO_START`、LocalSystem、命令行 `"<ProgramFiles>\SSHRemote\sshr.exe" host service`；失败恢复动作设为 1 分钟后重启。
 6. `StartServiceW`，等系统管道可连且 1 秒后仍可连（沿用 `wait_running` 的写法，换成 `connect_system`）。
 7. 删除本人的计划任务（若有），停掉它的进程。
+
+第 2 步停了正在运行的服务之后，第 3～6 步任何一步失败，都先把服务重新启动（用当时在位的那份 `sshr.exe`）并记日志，再返回错误。标准用户在已装系统服务的电脑上运行 `host install` 时以退出码 3 退出（只有管理员能更新服务），安装程序据此给出单独的提示。
 
 `host uninstall`：服务存在时（以管理员身份）停止并删除服务、删除 `%ProgramFiles%\SSHRemote`；删除本人的计划任务。
 
@@ -199,9 +201,11 @@ UU 远程、TeamViewer、RustDesk 的做法是：一个以 SYSTEM 运行在会�
 - 主界面版本过时时照旧调用 `install`，系统服务模式下会弹一次 UAC（每次升级一次）。
 
 **安装程序（installer.nsi）**：
-- 系统服务模式下不停止、不卸载服务（服务用的是 Program Files 里的副本，不占用安装目录的文件），文件复制完后运行一次 `sshr.exe host install`（弹一次 UAC）。用户点“否”时服务保持旧版本继续可用。
-- `DetectHost` 增加“服务是否存在”（`sc query SSHRemoteHost`）；计划任务模式的停止、恢复步骤不变。
-- 卸载时 `host uninstall`（服务存在时弹一次 UAC）。
+- `DetectHost` 增加“服务是否存在”（`sc query SSHRemoteHost`）。
+- 两种模式都不运行旧版的 `host uninstall`：本人的计划任务存在时只 `schtasks /End` 结束它（不需要管理员），任务本身保留。被占用的 `sshr.exe`（控制端 ssh 会话里的 `host bridge`、终端）改名为 `sshr.exe.old` 让出文件名，下次安装时删除；`SSHRemote.exe` 不改名，旧版窗口开着会把计划任务重新指向改名后的路径，仍提示用户关闭窗口。
+- 系统服务模式：不停止服务（服务用的是 Program Files 里的副本，不占用安装目录的文件），文件复制完后运行一次 `sshr.exe host install`（弹一次 UAC）。用户点“否”时服务保持旧版本继续可用；退出码 3（标准用户）时提示“本机的被控系统服务需要管理员账户更新：请用管理员账户运行安装程序。旧版本仍在运行。”
+- 计划任务模式：文件复制完后运行一次新版 `sshr.exe host install`。管理员弹一次 UAC，装好系统服务并删除计划任务；标准用户重新注册计划任务。失败或用户点“否”时计划任务还在、指向安装目录里的新文件，`schtasks /Run` 把它重新启动，并提示远程控制继续按原来的方式运行。用户取消安装（窗口没关）时同样 `schtasks /Run` 恢复旧任务。
+- 卸载时 `host uninstall`（服务存在时弹一次 UAC），并删除 `sshr.exe.old`。
 
 #### 4.4.6 主界面
 
@@ -282,15 +286,15 @@ Windows 的检查项：
   - 内容：`host service` 子命令（处理 STOP/SHUTDOWN/SESSIONCHANGE）；在控制台会话以 SYSTEM 令牌拉起 `host serve --system`（4.4.2），Job 对象、失败后按间隔重拉、会话号变化时重拉；日志目录（受保护 DACL）和服务、工作进程日志。单元测试覆盖重拉间隔和命令行拼接
   - 完成标准：`cargo test -p sshr-host` 通过；CI 打包通过；在测试电脑上手工复制到 Program Files 并 `sc create` 注册后，`sc start SSHRemoteHost` 能拉起工作进程（`sshr.exe` 用户为 SYSTEM、会话为控制台会话），控制端能连上并看到普通桌面
 
-- [ ] 阶段3：跟随输入桌面
+- [~] 阶段3：跟随输入桌面
   - 涉及模块：crates/host（src/windows/desktop.rs 新建、src/windows/capture.rs、src/windows/input/sendinput.rs、src/windows/power.rs、src/windows/session.rs、src/windows/mod.rs）
   - 依赖：阶段2
   - 验证方式：独立
-  - 内容：`InputDesktop`（`attach`、`changed`）；抓屏线程建复制前和 `ACCESS_LOST`/`E_ACCESSDENIED` 时切到输入桌面；`WinInjector` 改为专门的注入线程，注入前检查桌面变化，失败时切换后重试一次；唤醒屏幕走注入线程；`input_desktop_name` 改为 `pub(crate)`
+  - 内容：`InputDesktop`（`attach`、`changed`）；抓屏线程建复制前和 `ACCESS_LOST`/`E_ACCESSDENIED` 时切到输入桌面；`WinInjector` 改为专门的注入线程，注入前检查桌面变化，失败时切换后重试一次；唤醒屏幕在保持亮屏线程上切到输入桌面后发送；`input_desktop_name` 改为 `pub(crate)`
   - 完成标准：`cargo test -p sshr-host` 通过；CI 打包通过；测试电脑上用阶段2 的手工服务：控制端连上后 Win+L 能看到锁屏并输入密码解锁；运行需要管理员的程序能看到 UAC 窗口并点“是”；计划任务模式下锁屏仍发 `CaptureBlocked`（日志确认）
   - 试用点：控制端连上测试电脑后按 Win+L，确认能看到锁屏并输入密码解锁；再运行一个需要管理员权限的程序，确认能点 UAC 的“是”
 
-- [ ] 阶段4：安装、卸载与主界面
+- [~] 阶段4：安装、卸载与主界面
   - 涉及模块：crates/host（src/install/windows/system_service.rs 新建、src/install/windows/service.rs、src/install/windows.rs、src/install/mod.rs、src/cli.rs 的 check 输出）、crates/client（src/host_service.rs）、packaging/windows/installer.nsi
   - 依赖：阶段2
   - 验证方式：独立

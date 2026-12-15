@@ -26,7 +26,7 @@ pub use unix::{host_endpoint, Canceller, LocalListener, LocalStream};
 #[cfg(windows)]
 pub use windows::{
     current_user_sid, endpoint_exists, host_endpoint, is_administrator, system_host_endpoint, Canceller, LocalListener,
-    LocalStream, SecurityDescriptor,
+    LocalStream, ObjectOwner, SecurityDescriptor,
 };
 
 /// Where a listener can be reached: a socket path on Unix, a pipe name

@@ -66,6 +66,10 @@ Var HostWasEnabled
 ; `host install` updates that copy after the files are replaced.
 Var SystemService
 
+; Exit status of `host install` when the system service is installed and
+; only an administrator account can update it (NEEDS_ADMIN_EXIT in the host).
+!define NEEDS_ADMIN_EXIT 3
+
 ; Runs `sshr.exe <args>` from the install folder, logging its output.
 !macro RunSshr ARGS
     DetailPrint "sshr.exe ${ARGS}"
@@ -101,6 +105,39 @@ Var SystemService
 !insertmacro DefineWaitUntilClosed ""
 !insertmacro DefineWaitUntilClosed "un."
 
+; A running executable can still be renamed. sshr.exe is held by ssh
+; sessions of controllers (`sshr host bridge`) and by terminals, so a locked
+; one is moved aside to sshr.exe.old and the new file takes its name; the
+; old copy is deleted on a later install. SSHRemote.exe is not moved: an
+; open window of the old version would set the host up again with the
+; renamed path, so the user is asked to close it instead.
+Function MoveLockedConsoleExe
+    ${If} ${FileExists} "$INSTDIR\sshr.exe"
+        ClearErrors
+        FileOpen $0 "$INSTDIR\sshr.exe" a
+        ${If} ${Errors}
+            Delete "$INSTDIR\sshr.exe.old"
+            ClearErrors
+            Rename "$INSTDIR\sshr.exe" "$INSTDIR\sshr.exe.old"
+            ${IfNot} ${Errors}
+                DetailPrint "sshr.exe 正在使用，旧文件已改名为 sshr.exe.old"
+            ${EndIf}
+        ${Else}
+            FileClose $0
+        ${EndIf}
+    ${EndIf}
+FunctionEnd
+
+; Deletes a copy moved aside by an earlier install; one still in use stays
+; until the next install.
+!macro DefineDeleteOldCopies PREFIX
+    Function ${PREFIX}DeleteOldCopies
+        Delete "$INSTDIR\sshr.exe.old"
+    FunctionEnd
+!macroend
+!insertmacro DefineDeleteOldCopies ""
+!insertmacro DefineDeleteOldCopies "un."
+
 ; Uses the same task name and check as `sshr host install` (schtasks /Query);
 ; `sc query` fails for a service that does not exist, also for standard users.
 Function DetectHost
@@ -121,31 +158,45 @@ Function DetectHost
     DetailPrint "已安装系统服务：$SystemService"
 FunctionEnd
 
-; Stops the old host so its files can be replaced. With the system service
-; only a leftover task of this user can hold them; it is ended, not deleted,
-; since `host uninstall` would remove the system service too.
+; Ends this user's task so its files can be replaced. The task is kept, not
+; deleted: it is what keeps remote control working when the new version is
+; not set up in the end. The system service runs its own copy and stays.
 Function StopOldHost
-    ${If} $SystemService == 1
-        ${If} $HostWasEnabled == 1
-            ReadEnvStr $1 USERNAME
-            nsExec::ExecToLog 'schtasks.exe /End /TN "SSHRemote Host ($1)"'
-            Pop $0
-        ${EndIf}
-    ${ElseIf} ${FileExists} "$INSTDIR\sshr.exe"
-        !insertmacro RunSshr "host uninstall"
+    ${If} $HostWasEnabled == 1
+        ReadEnvStr $1 USERNAME
+        nsExec::ExecToLog 'schtasks.exe /End /TN "SSHRemote Host ($1)"'
+        Pop $0
+        DetailPrint "schtasks /End: $0"
+        ; The ended process may take a moment to release its executable.
+        Sleep 1000
     ${EndIf}
 FunctionEnd
 
-; Task mode only: the system service keeps running its own copy meanwhile.
+; Starts this user's task again (task mode only). It runs SSHRemote.exe from
+; the install folder, so it picks up whichever version is there.
+Function RunTask
+    ${If} $SystemService == 0
+    ${AndIf} $HostWasEnabled == 1
+        ReadEnvStr $1 USERNAME
+        nsExec::ExecToLog 'schtasks.exe /Run /TN "SSHRemote Host ($1)"'
+        Pop $0
+        DetailPrint "schtasks /Run: $0"
+    ${EndIf}
+FunctionEnd
+
+; Task mode: one `host install` with the new files. An administrator gets one
+; UAC prompt and moves to the system service, which deletes the task; a
+; standard user gets the task registered again. When that fails or the
+; prompt is declined, the task still exists and is started again.
 Function RestoreHost
     ${If} $SystemService == 1
+    ${OrIf} $HostWasEnabled == 0
         Return
     ${EndIf}
-    ${If} $HostWasEnabled == 1
-        !insertmacro RunSshr "host install"
-        ${If} $0 != 0
-            MessageBox MB_OK|MB_ICONEXCLAMATION "被控服务没能重新启用。请打开 SSHRemote，在“本机被控”里点“启用被控”。" /SD IDOK
-        ${EndIf}
+    !insertmacro RunSshr "host install"
+    ${If} $0 != 0
+        Call RunTask
+        MessageBox MB_OK|MB_ICONEXCLAMATION "被控服务没有切换到新的运行方式（管理员账户需要在“用户账户控制”窗口里点“是”），远程控制继续按原来的方式运行，锁屏、UAC 和登录界面仍无法远程操作。可以稍后打开 SSHRemote，在“本机被控”里点“启用被控”再试。" /SD IDOK
     ${EndIf}
 FunctionEnd
 
@@ -154,7 +205,9 @@ FunctionEnd
 Function UpdateSystemService
     ${If} $SystemService == 1
         !insertmacro RunSshr "host install"
-        ${If} $0 != 0
+        ${If} $0 == ${NEEDS_ADMIN_EXIT}
+            MessageBox MB_OK|MB_ICONEXCLAMATION "本机的被控系统服务需要管理员账户更新：请用管理员账户运行安装程序。旧版本仍在运行。" /SD IDOK
+        ${ElseIf} $0 != 0
             MessageBox MB_OK|MB_ICONEXCLAMATION "被控系统服务没有更新到新版本（需要管理员账户在“用户账户控制”窗口里点“是”），旧版本仍在运行。可以稍后打开 SSHRemote，在“本机被控”里点“启用被控”再试。" /SD IDOK
         ${EndIf}
     ${EndIf}
@@ -163,12 +216,14 @@ FunctionEnd
 Section "Install"
     SetShellVarContext current
     Call DetectHost
+    Call DeleteOldCopies
     Call StopOldHost
+    Call MoveLockedConsoleExe
     Call WaitUntilClosed
     Pop $0
     ${If} $0 == 0
-        ; Give the old files their service back before giving up.
-        Call RestoreHost
+        ; The old files are still in place; start their task again.
+        Call RunTask
         Abort "SSHRemote 正在运行，安装已取消。"
     ${EndIf}
 
@@ -192,9 +247,10 @@ Section "Install"
     ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
     WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" $0
 
-    ; Point the service at the new files (no-op when it was never enabled).
+    ; Set up the new files (no-op when the host was never enabled).
     Call RestoreHost
     Call UpdateSystemService
+    Call DeleteOldCopies
 SectionEnd
 
 Section "Uninstall"
@@ -211,6 +267,7 @@ Section "Uninstall"
 
     Delete "$INSTDIR\SSHRemote.exe"
     Delete "$INSTDIR\sshr.exe"
+    Call un.DeleteOldCopies
     Delete "$INSTDIR\${NOTES}"
     Delete "$INSTDIR\uninstall.exe"
     RMDir "$INSTDIR"

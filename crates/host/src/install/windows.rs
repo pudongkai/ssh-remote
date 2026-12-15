@@ -25,6 +25,34 @@ pub use service::{account_is_admin, install, service_outdated, service_running, 
 #[cfg(windows)]
 pub use system_service::{installed_exe, installed_version, state as system_service_state};
 
+/// Exit status of `host install` when the system service is installed and
+/// this account, not an administrator, cannot update it; the installer
+/// tells the user to run it from an administrator account.
+pub const NEEDS_ADMIN_EXIT: u8 = 3;
+
+/// `host install` was refused: only an administrator can update the
+/// installed system service. Exits with `NEEDS_ADMIN_EXIT`.
+#[derive(Debug)]
+pub struct SystemServiceNeedsAdmin;
+
+impl std::fmt::Display for SystemServiceNeedsAdmin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("本机已安装 SSHRemote 系统服务，只有管理员账户能更新它；被控端也只允许管理员账户连接。")
+    }
+}
+
+impl std::error::Error for SystemServiceNeedsAdmin {}
+
+/// Windows errors of a file another process still has open:
+/// `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION`.
+const IN_USE_ERRORS: [i32; 3] = [5, 32, 33];
+
+/// Whether `e` means the file is still in use and a retry may succeed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn file_in_use(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error().is_some_and(|code| IN_USE_ERRORS.contains(&code))
+}
+
 /// How `sshr.exe`, the copy the system service runs, reaches the host commands.
 const CONSOLE_HOST_PREFIX: &str = "host";
 
@@ -250,6 +278,16 @@ mod tests {
         assert!(!version_newer("0.3.0", "0.4.0"));
         assert!(!version_newer("0.3.0-beta", "0.3.0"));
         assert!(version_newer("0.3.1-beta", "0.3.0"));
+    }
+
+    #[test]
+    fn files_still_open_elsewhere_are_retried() {
+        use std::io::{Error, ErrorKind};
+        assert!(file_in_use(&Error::from_raw_os_error(32)));
+        assert!(file_in_use(&Error::from_raw_os_error(33)));
+        assert!(file_in_use(&Error::from(ErrorKind::PermissionDenied)));
+        assert!(!file_in_use(&Error::from(ErrorKind::NotFound)));
+        assert!(!file_in_use(&Error::from_raw_os_error(112)));
     }
 
     #[test]

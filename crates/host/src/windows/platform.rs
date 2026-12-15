@@ -41,7 +41,7 @@ impl Platform for WinPlatform {
             return Permissions { screen: false, accessibility: false };
         }
         if !state.desktop_usable() {
-            tracing::info!(desktop = ?state.input_desktop, "lock screen or UAC prompt: cannot show or control it meanwhile");
+            tracing::info!(desktop = ?state.input_desktop, "input is on another desktop (lock screen or UAC prompt); a user-mode host cannot show or control it");
         }
         Permissions { screen: true, accessibility: true }
     }

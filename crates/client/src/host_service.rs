@@ -50,6 +50,9 @@ pub struct HostReply {
     pub outcome: Option<Result<String, String>>,
 }
 
+/// Name of the line for the background service.
+const SERVICE_CHECK: &str = "后台服务";
+
 /// System settings the panel links to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPane {
@@ -78,7 +81,8 @@ pub fn spawn(op: HostOp, reply: impl FnOnce(HostReply) + Send + 'static) {
 
 fn query() -> HostStatus {
     let running = install::service_running();
-    let mut checks = vec![HostCheck { name: "后台服务", ok: running, words: ("运行中", "未运行"), fix: None, advisory: false }];
+    let service = HostCheck { name: platform::service_check_name(), ok: running, words: ("运行中", "未运行"), fix: None, advisory: false };
+    let mut checks = vec![service];
     checks.extend(platform::checks());
     checks.push(HostCheck {
         name: "远程登录（SSH）",
@@ -176,6 +180,11 @@ mod platform {
     use super::{HostCheck, SettingsPane};
     use crate::cli::HOST_COMMAND;
 
+    /// Name of the line for the service itself.
+    pub fn service_check_name() -> &'static str {
+        super::SERVICE_CHECK
+    }
+
     /// Permissions of this app, which the service shares since it runs the same executable.
     pub fn checks() -> Vec<HostCheck> {
         vec![
@@ -259,14 +268,25 @@ mod platform {
 
     const NOT_ON_CONSOLE: &str = "当前是远程桌面会话或 session 0";
 
+    const SYSTEM_SERVICE_CHECK: &str = "系统服务";
+
+    /// Name of the line for the service itself: the system service when it
+    /// is installed, the scheduled task otherwise.
+    pub fn service_check_name() -> &'static str {
+        if system_service_installed() {
+            SYSTEM_SERVICE_CHECK
+        } else {
+            super::SERVICE_CHECK
+        }
+    }
+
     /// There are no permissions to grant. The system service follows the
-    /// console by itself; the task must run in the session shown on this
-    /// computer's screen, and reaches the lock screen and UAC prompts only
-    /// for an administrator.
+    /// console by itself, and its state is the service line; the task must
+    /// run in the session shown on this computer's screen, and reaches the
+    /// lock screen and UAC prompts only for an administrator.
     pub fn checks() -> Vec<HostCheck> {
         if system_service_installed() {
-            let running = install::service_running();
-            return vec![HostCheck { name: "系统服务", ok: running, words: ("运行中", "未运行"), fix: None, advisory: false }];
+            return Vec::new();
         }
         let on_console = SessionState::current().on_console();
         let mut checks =

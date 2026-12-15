@@ -19,8 +19,8 @@ pub struct SessionState {
     pub process_session: Option<u32>,
     /// Session attached to the physical console, `u32::MAX` when none is.
     pub console_session: u32,
-    /// Name of the desktop receiving input, `None` when it cannot be opened
-    /// (a secure desktop such as the lock screen or a UAC prompt).
+    /// Name of the desktop receiving input, `None` when this
+    /// process may not open it (a secure desktop seen from a user process).
     pub input_desktop: Option<String>,
 }
 

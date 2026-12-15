@@ -22,20 +22,25 @@ use windows_service::service::{
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use super::service::{check_install_location, wait_running};
-use super::{system_service_args, version_args, version_in_output, version_newer};
+use super::{file_in_use, system_service_args, version_args, version_in_output, version_newer};
 use crate::install::output_text;
 use crate::windows::service::SERVICE_LOG_FILE;
-use crate::windows::system_paths::{is_missing_service, prepare_log_dir, SystemDirs, SERVICE_NAME};
+use crate::windows::system_paths::{is_missing_service, prepare_system_dirs, SystemDirs, SERVICE_NAME};
 
 const DISPLAY_NAME: &str = "SSHRemote Host";
 const DESCRIPTION: &str =
     "SSHRemote 被控端：让本机管理员账户通过 SSH 远程查看和操作这台电脑，包括锁屏、UAC 和登录界面。";
-/// How long the service may take to stop, so its executable can be replaced.
-const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the service may take to finish starting, and then to stop, so
+/// its executable can be replaced.
+const SERVICE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a replaced or removed executable may stay in use after the
 /// service stopped, while its worker process is ending.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_millis(200);
+/// Interval between queries of the service state or retries of a file in use.
+const SCM_POLL: Duration = Duration::from_millis(200);
+/// Account the service runs as; `change_config` keeps the old account when
+/// none is given, so it is always named.
+const SERVICE_ACCOUNT: &str = "LocalSystem";
 /// The service control manager restarts a failed service after this long.
 const RESTART_DELAY: Duration = Duration::from_secs(60);
 /// The failure count starts over after a day without failures.
@@ -45,7 +50,9 @@ const FAILURE_RESET: Duration = Duration::from_secs(24 * 60 * 60);
 const STOP_NOT_NEEDED: [i32; 2] = [1061, 1062];
 
 /// Copies `sshr.exe` from this program's folder to Program Files, registers
-/// or updates the service and (re)starts it.
+/// or updates the service and (re)starts it. When that fails after a running
+/// service was stopped, the service is started again, with whichever copy
+/// is in place, before the error is returned.
 pub fn install() -> Result<()> {
     let source = copy_source()?;
     check_install_location(&source)?;
@@ -53,18 +60,44 @@ pub fn install() -> Result<()> {
     tracing::info!(source = %source.display(), target = %dirs.install.display(), "installing system service");
     let access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
     let manager = ServiceManager::local_computer(None::<&str>, access).context("open the service control manager")?;
-    if let Some(service) = open(&manager, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP)? {
-        stop(&service)?;
+    let previous = open(&manager, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START)?;
+    let was_running = match &previous {
+        Some(service) => stop(service)?,
+        None => false,
+    };
+    let result = replace_and_start(&manager, &source, &dirs);
+    if let (Err(e), Some(service), true) = (&result, &previous, was_running) {
+        tracing::warn!(error = format!("{e:#}"), "update failed, starting the system service again");
+        restart_previous(service);
     }
-    let exe = copy_exe(&source, &dirs.install)?;
-    prepare_log_dir(&dirs)?;
-    let service = register(&manager, &exe)?;
+    result
+}
+
+/// Copies the executable, prepares the directories, registers the service
+/// and starts it, waiting until its pipe accepts connections.
+fn replace_and_start(manager: &ServiceManager, source: &Path, dirs: &SystemDirs) -> Result<()> {
+    let exe = copy_exe(source, &dirs.install)?;
+    prepare_system_dirs(dirs)?;
+    let service = register(manager, &exe)?;
     service.start(&[] as &[&OsStr]).context("start the system service")?;
     tracing::info!(service = SERVICE_NAME, "system service started");
     let endpoint = local_ipc::system_host_endpoint();
-    wait_running(|| LocalStream::connect_system(&endpoint).is_ok(), &log_hint(&dirs))?;
+    wait_running(|| LocalStream::connect_system(&endpoint).is_ok(), &log_hint(dirs))?;
     tracing::info!(%endpoint, "system service is running");
     Ok(())
+}
+
+/// Starts the service stopped by a failed update unless it runs already.
+/// Failures are only logged: the update's own error is what gets reported.
+fn restart_previous(service: &Service) {
+    match service.query_status().map(|status| status.current_state) {
+        Ok(ServiceState::Stopped) => match service.start(&[] as &[&OsStr]) {
+            Ok(()) => tracing::info!(service = SERVICE_NAME, "system service started again after the failed update"),
+            Err(e) => tracing::error!(service = SERVICE_NAME, error = %e, "cannot start the system service again"),
+        },
+        Ok(state) => tracing::info!(service = SERVICE_NAME, ?state, "system service not stopped, leaving it"),
+        Err(e) => tracing::error!(service = SERVICE_NAME, error = %e, "cannot query the system service"),
+    }
 }
 
 /// Stops and deletes the service and removes its copy in Program Files. Logs stay.
@@ -161,29 +194,39 @@ fn open(manager: &ServiceManager, access: ServiceAccess) -> Result<Option<Servic
 }
 
 /// Stops the service and waits until the service control manager reports
-/// it stopped, so its executable is no longer in use.
-fn stop(service: &Service) -> Result<()> {
-    if service.query_status().context("query the system service")?.current_state == ServiceState::Stopped {
-        return Ok(());
+/// it stopped, so its executable is no longer in use. A service still
+/// starting cannot take the stop request, so that is waited out first.
+/// Returns whether it was not stopped already.
+fn stop(service: &Service) -> Result<bool> {
+    let state = wait_while(service, ServiceState::StartPending)?;
+    if state == ServiceState::Stopped {
+        return Ok(false);
     }
     match service.stop() {
-        Ok(_) => tracing::info!(service = SERVICE_NAME, "stopping system service"),
+        Ok(_) => tracing::info!(service = SERVICE_NAME, ?state, "stopping system service"),
         Err(windows_service::Error::Winapi(e)) if e.raw_os_error().is_some_and(|c| STOP_NOT_NEEDED.contains(&c)) => {
             tracing::info!(service = SERVICE_NAME, error = %e, "system service not accepting stop")
         }
         Err(e) => return Err(e).context("stop the system service"),
     }
-    let deadline = Instant::now() + STOP_TIMEOUT;
+    let state = wait_while(service, ServiceState::StopPending)?;
+    if state != ServiceState::Stopped {
+        bail!("系统服务 {SERVICE_NAME} 在 {} 秒内没有停止（状态 {state:?}），请稍后再试。", SERVICE_STOP_TIMEOUT.as_secs());
+    }
+    tracing::info!(service = SERVICE_NAME, "system service stopped");
+    Ok(true)
+}
+
+/// Queries the service until its state is no longer `pending` or
+/// `SERVICE_STOP_TIMEOUT` passed, and returns the last state.
+fn wait_while(service: &Service, pending: ServiceState) -> Result<ServiceState> {
+    let deadline = Instant::now() + SERVICE_STOP_TIMEOUT;
     loop {
         let state = service.query_status().context("query the system service")?.current_state;
-        if state == ServiceState::Stopped {
-            tracing::info!(service = SERVICE_NAME, "system service stopped");
-            return Ok(());
+        if state != pending || Instant::now() >= deadline {
+            return Ok(state);
         }
-        if Instant::now() >= deadline {
-            bail!("系统服务 {SERVICE_NAME} 在 {} 秒内没有停止（状态 {state:?}），请稍后再试。", STOP_TIMEOUT.as_secs());
-        }
-        thread::sleep(POLL);
+        thread::sleep(SCM_POLL);
     }
 }
 
@@ -205,9 +248,9 @@ fn retry_while_in_use(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> 
     let deadline = Instant::now() + RELEASE_TIMEOUT;
     loop {
         match op() {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && Instant::now() < deadline => {
+            Err(e) if file_in_use(&e) && Instant::now() < deadline => {
                 tracing::debug!(error = %e, "file in use, retrying");
-                thread::sleep(POLL);
+                thread::sleep(SCM_POLL);
             }
             result => return result,
         }
@@ -226,8 +269,9 @@ fn register(manager: &ServiceManager, exe: &Path) -> Result<Service> {
         executable_path: exe.to_path_buf(),
         launch_arguments: system_service_args().into_iter().map(OsString::from).collect(),
         dependencies: Vec::new(),
-        account_name: None,
-        account_password: None,
+        account_name: Some(SERVICE_ACCOUNT.into()),
+        // LocalSystem has no password; an empty one is what the service control manager expects.
+        account_password: Some(OsString::new()),
     };
     let access = ServiceAccess::QUERY_STATUS | ServiceAccess::START | ServiceAccess::CHANGE_CONFIG;
     let service = match open(manager, access)? {
