@@ -186,9 +186,52 @@ fn check() -> Result<()> {
         Ok(monitors) => print_monitors(&monitors),
         Err(e) => println!("displays:        unavailable ({e})"),
     }
+    let system_service = print_system_service_status();
     print_service_status();
-    println!("note: input does not reach windows of programs running as administrator, the lock screen or UAC prompts.");
+    if !system_service {
+        println!("note: without the system service, input does not reach windows of programs running as administrator, the lock screen or UAC prompts.");
+    }
     Ok(())
+}
+
+/// State, version and pipe of the system service; returns whether it is installed.
+#[cfg(windows)]
+fn print_system_service_status() -> bool {
+    use crate::install;
+    use crate::windows::system_paths::SERVICE_NAME;
+    use windows_service::service::ServiceState;
+    let state = match install::system_service_state() {
+        Ok(None) => {
+            println!("system service:  {SERVICE_NAME} not installed");
+            return false;
+        }
+        Ok(Some(ServiceState::Running)) => "running".to_string(),
+        Ok(Some(ServiceState::Stopped)) => "stopped".to_string(),
+        Ok(Some(other)) => format!("{other:?}"),
+        Err(e) => format!("unknown ({e:#})"),
+    };
+    println!("system service:  {SERVICE_NAME} {state}");
+    let exe = install::installed_exe().map_or_else(|e| format!("unknown ({e:#})"), |p| p.display().to_string());
+    let version = install::installed_version().unwrap_or_else(|e| format!("unknown ({e:#})"));
+    println!("system exe:      {exe}, version {version}");
+    let endpoint = sshr_proto::local_ipc::system_host_endpoint();
+    println!("system pipe:     {endpoint} ({})", system_pipe_check(&endpoint));
+    true
+}
+
+/// Result of connecting to the system pipe and checking that SYSTEM owns it.
+#[cfg(windows)]
+fn system_pipe_check(endpoint: &sshr_proto::local_ipc::Endpoint) -> String {
+    /// `ERROR_ACCESS_DENIED`: the pipe's DACL lets only elevated administrators in.
+    const ACCESS_DENIED: i32 = 5;
+    match sshr_proto::local_ipc::LocalStream::connect_system(endpoint) {
+        Ok(_) => "owner SYSTEM, connected".into(),
+        Err(e) if e.raw_os_error() == Some(ACCESS_DENIED) => {
+            format!("access denied, run this check as administrator ({e})")
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => format!("owner check FAILED: {e}"),
+        Err(e) => format!("cannot connect: {e}"),
+    }
 }
 
 #[cfg(windows)]
@@ -223,7 +266,8 @@ fn print_service_status() {
     }
     match server::endpoint() {
         Ok(endpoint) => {
-            let running = yes_no(install::service_running(), "service running", "service NOT running");
+            let listening = sshr_proto::local_ipc::endpoint_exists(&endpoint);
+            let running = yes_no(listening, "service running", "service NOT running");
             println!("pipe:            {endpoint} ({running})");
         }
         Err(e) => println!("pipe:            unknown ({e:#})"),

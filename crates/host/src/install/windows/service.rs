@@ -1,6 +1,7 @@
-//! Scheduled task control through `schtasks.exe`. Whether the service runs
-//! is told by its pipe, which is more reliable than parsing the localized
-//! output of `schtasks /Query`.
+//! Choosing between the system service (`system_service`) and the
+//! scheduled task, and task control through `schtasks.exe`. Whether the
+//! service runs is told by its pipe, which is more reliable than parsing the
+//! localized output of `schtasks /Query`.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -16,9 +17,10 @@ use sshr_proto::{paths, process};
 use windows::core::PWSTR;
 use windows::Win32::System::WindowsProgramming::GetUserNameW;
 
-use super::{elevate, is_transient_location, render_task_xml, service_exe, task_name};
+use super::{elevate, is_transient_location, render_task_xml, service_exe, system_service, task_name};
 use crate::install::{output_text, remove_file_if_present};
 use crate::server;
+use crate::windows::system_paths::{system_service_installed, SystemDirs};
 
 /// How long an ended task may take to close its pipe.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,13 +60,30 @@ impl Layout {
     }
 }
 
-/// Registers the task for the service executable and (re)starts it. The task
-/// runs `<exe> <service_prefix...> serve`; `SSHRemote.exe` takes the same
-/// arguments as `sshr.exe`, so the prefix carries over when it is chosen.
+/// An elevated administrator installs or updates the system service and
+/// then removes this user's task; an administrator with a filtered token
+/// does so through one UAC prompt. A standard user gets the scheduled task.
 pub fn install(service_prefix: &[&str]) -> Result<()> {
     if elevate::can_elevate()? {
         return run_elevated(service_prefix, "install");
     }
+    if local_ipc::is_administrator().context("check administrator rights")? {
+        system_service::install()?;
+        if let Err(e) = Layout::current().and_then(|layout| remove_task(&layout)) {
+            tracing::warn!(error = format!("{e:#}"), "cannot remove the scheduled task");
+        }
+        return Ok(());
+    }
+    if system_service_installed() {
+        bail!("本机已安装 SSHRemote 系统服务，只有管理员账户能更新它；被控端也只允许管理员账户连接。");
+    }
+    install_task(service_prefix)
+}
+
+/// Registers the task for the service executable and (re)starts it. The task
+/// runs `<exe> <service_prefix...> serve`; `SSHRemote.exe` takes the same
+/// arguments as `sshr.exe`, so the prefix carries over when it is chosen.
+fn install_task(service_prefix: &[&str]) -> Result<()> {
     let layout = Layout::current()?;
     tracing::info!(exe = %layout.exe.display(), task = %layout.task_name, "installing service");
     check_install_location(&layout.exe)?;
@@ -75,48 +94,82 @@ pub fn install(service_prefix: &[&str]) -> Result<()> {
     write_task_xml(&layout, &args)?;
     task.create(&layout.task_xml)?;
     task.run()?;
-    wait_running(&layout)?;
+    wait_running(|| LocalStream::connect(&layout.endpoint).is_ok(), &log_hint(&layout))?;
     tracing::info!(endpoint = %layout.endpoint, "service is running");
     Ok(())
 }
 
-/// Stops the service and deletes its task, task file and build stamp. Logs stay.
+/// Stops and deletes the system service when it exists (administrators
+/// only), then this user's task, task file and build stamp. Logs stay.
 pub fn uninstall(service_prefix: &[&str]) -> Result<()> {
     if elevate::can_elevate()? {
         return run_elevated(service_prefix, "uninstall");
     }
-    let layout = Layout::current()?;
-    tracing::info!(task = %layout.task_name, "uninstalling service");
+    let system = system_service_installed();
+    let admin = local_ipc::is_administrator().context("check administrator rights")?;
+    if system && admin {
+        system_service::uninstall()?;
+    }
+    remove_task(&Layout::current()?)?;
+    if system && !admin {
+        bail!("本账户的计划任务已删除；本机的 SSHRemote 系统服务只有管理员账户能停止和删除。");
+    }
+    Ok(())
+}
+
+/// Stops this user's task and deletes it, its task file and build stamp.
+fn remove_task(layout: &Layout) -> Result<()> {
+    tracing::info!(task = %layout.task_name, "removing scheduled task");
     let task = Task { name: &layout.task_name };
     task.end();
     task.delete()?;
     wait_stopped(&layout.endpoint)?;
     remove_file_if_present(&layout.task_xml)?;
     remove_file_if_present(&layout.build_stamp)?;
-    tracing::info!(logs = %layout.log_dir.display(), "service uninstalled, logs kept");
+    tracing::info!(logs = %layout.log_dir.display(), "scheduled task removed, logs kept");
     Ok(())
 }
 
 /// Runs `<exe> <service_prefix...> <command>` as administrator: only an
-/// elevated process may register or delete a task that runs elevated.
+/// elevated process may set up the system service or register or delete a
+/// task that runs elevated.
 fn run_elevated(service_prefix: &[&str], command: &str) -> Result<()> {
     tracing::info!(command, "asking for administrator rights");
     let args: Vec<&str> = service_prefix.iter().copied().chain([command]).collect();
     let code = elevate::run_elevated(&args)?;
     if code != 0 {
-        bail!("以管理员身份运行“{command}”失败（退出码 {code}）；{}", log_hint(&Layout::current()?));
+        let hint = match SystemDirs::current() {
+            Ok(dirs) if command == "install" => system_service::log_hint(&dirs),
+            _ => log_hint(&Layout::current()?),
+        };
+        bail!("以管理员身份运行“{command}”失败（退出码 {code}）；{hint}");
     }
     Ok(())
 }
 
-/// Whether a service listens on this user's pipe.
+/// Whether this account is an administrator, elevated or not, and so can
+/// set up the system service.
+pub fn account_is_admin() -> bool {
+    elevate::can_elevate().unwrap_or(false) || local_ipc::is_administrator().unwrap_or(false)
+}
+
+/// Whether the host listens: on the system pipe when the system service is
+/// installed, on this user's pipe otherwise.
 pub fn service_running() -> bool {
+    if system_service_installed() {
+        return local_ipc::endpoint_exists(&local_ipc::system_host_endpoint());
+    }
     server::endpoint().is_ok_and(|endpoint| local_ipc::endpoint_exists(&endpoint))
 }
 
-/// Whether the running service was started from a different copy of the
-/// executable than the one `install` would register now.
+/// With the system service: whether this program is newer than its copy and
+/// this account could update it. With the task: whether the running service
+/// was started from a different copy of the executable than the one
+/// `install` would register now.
 pub fn service_outdated() -> bool {
+    if system_service_installed() {
+        return account_is_admin() && system_service::outdated();
+    }
     let Ok(layout) = Layout::current() else { return false };
     let Ok(ours) = server::exe_fingerprint(&layout.exe) else { return false };
     let running = fs::read_to_string(&layout.build_stamp).unwrap_or_default();
@@ -129,7 +182,7 @@ pub fn task_registered() -> bool {
 }
 
 /// Refuses to register a copy that will disappear.
-fn check_install_location(exe: &Path) -> Result<()> {
+pub(super) fn check_install_location(exe: &Path) -> Result<()> {
     if is_transient_location(exe, &std::env::temp_dir()) {
         bail!(
             "SSHRemote 正在从临时文件夹运行（{}），通常是直接在压缩包里打开的。请先安装或解压到固定位置，再从那里打开。",
@@ -151,12 +204,6 @@ fn write_task_xml(layout: &Layout, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// A real connection, so a service that listens but cannot accept does not
-/// pass; the server only logs such probes at debug level.
-fn pipe_open(endpoint: &Endpoint) -> bool {
-    LocalStream::connect(endpoint).is_ok()
-}
-
 fn wait_stopped(endpoint: &Endpoint) -> Result<()> {
     let deadline = Instant::now() + STOP_TIMEOUT;
     while local_ipc::endpoint_exists(endpoint) {
@@ -168,19 +215,23 @@ fn wait_stopped(endpoint: &Endpoint) -> Result<()> {
     Ok(())
 }
 
-fn wait_running(layout: &Layout) -> Result<()> {
+/// Waits until `pipe_open` succeeds and still succeeds `STABLE_AFTER` later.
+/// `pipe_open` should make a real connection, so a service that listens but
+/// cannot accept does not pass; the server only logs such probes at debug
+/// level. `hint` says where to look when it does not.
+pub(super) fn wait_running(pipe_open: impl Fn() -> bool, hint: &str) -> Result<()> {
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
-        if pipe_open(&layout.endpoint) {
+        if pipe_open() {
             thread::sleep(STABLE_AFTER);
-            if pipe_open(&layout.endpoint) {
+            if pipe_open() {
                 return Ok(());
             }
-            bail!("被控服务启动后很快退出了；{}", log_hint(layout));
+            bail!("被控服务启动后很快退出了；{hint}");
         }
         thread::sleep(POLL);
     }
-    bail!("被控服务在 {} 秒内没有启动；{}", START_TIMEOUT.as_secs(), log_hint(layout))
+    bail!("被控服务在 {} 秒内没有启动；{hint}", START_TIMEOUT.as_secs())
 }
 
 fn log_hint(layout: &Layout) -> String {

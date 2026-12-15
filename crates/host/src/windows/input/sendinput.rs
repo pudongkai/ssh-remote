@@ -1,13 +1,18 @@
-//! `WinInjector`: posts the client's input with `SendInput`. The target
-//! monitor (identified by device name, like capture) is looked up again when the virtual desktop changes and every
+//! `WinInjector`: posts the client's input with `SendInput` from its own
+//! `sendinput` thread, which follows the input desktop (`desktop.rs`) so
+//! input reaches the lock screen and UAC prompts when the host runs as
+//! SYSTEM. The target monitor (identified by device name, like capture) is
+//! looked up again when the virtual desktop changes and every
 //! `REFRESH_INTERVAL`, so resolution changes and hot-plugged monitors move
 //! the mapping along without a new session.
 
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
+use sshr_proto::crossbeam_channel::{self, Receiver, Sender};
 use sshr_proto::{MouseButtonKind, ScrollUnit};
-use windows::Win32::Foundation::GetLastError;
+use windows::Win32::Foundation::{GetLastError, WIN32_ERROR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
@@ -21,13 +26,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::{monitor_rect, scancode, to_absolute, VirtualRect, WheelConverter};
 use crate::input_common::{normalized_to_global, DisplayRect, InputState};
 use crate::platform::{InputEvent, InputInjector, SelectedDisplay};
+use crate::windows::desktop::{send_with_reattach, InputDesktop};
 use crate::windows::displays;
 
 /// How often the target monitor is looked up while the virtual desktop
 /// stays the same size (a monitor can change without changing it).
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+/// Events queued for the input thread before `inject` waits.
+const QUEUE_CAPACITY: usize = 256;
 
+/// Work for the input thread.
+enum Command {
+    Event(InputEvent),
+    ReleaseAll,
+}
+
+/// Session-side handle: queues events for the `sendinput` thread, which
+/// lifts held input and ends when this is dropped.
 pub struct WinInjector {
+    commands: Option<Sender<Command>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// State of the input thread.
+struct Injector {
+    input_desktop: InputDesktop,
     index: usize,
     /// GDI device name of the target, fixed once found so the input follows
     /// the same monitor as capture even when display indexes shift.
@@ -39,6 +62,8 @@ pub struct WinInjector {
     wheel: WheelConverter,
     /// Last `SendInput` call was refused (secure desktop, other session).
     blocked: bool,
+    /// An injection error was logged at warn; repeats go to debug.
+    error_logged: bool,
 }
 
 /// A mouse event; also used to wake the display.
@@ -94,8 +119,64 @@ pub fn send(inputs: &[INPUT]) -> usize {
 
 impl WinInjector {
     pub fn new(selected: &SelectedDisplay) -> Self {
-        let mut injector = WinInjector {
-            index: selected.index,
+        let index = selected.index;
+        let (commands, received) = crossbeam_channel::bounded(QUEUE_CAPACITY);
+        let thread = thread::Builder::new().name("sendinput".into()).spawn(move || run(index, received));
+        match thread {
+            Ok(thread) => WinInjector { commands: Some(commands), thread: Some(thread) },
+            Err(e) => {
+                tracing::error!(error = %e, "cannot start the input thread; input is ignored");
+                WinInjector { commands: None, thread: None }
+            }
+        }
+    }
+}
+
+impl InputInjector for WinInjector {
+    // Injection runs on the input thread, so its errors are logged there
+    // and this only fails when that thread is gone.
+    fn inject(&mut self, event: InputEvent) -> Result<()> {
+        let commands = self.commands.as_ref().ok_or_else(|| anyhow!("input thread not running"))?;
+        commands.send(Command::Event(event)).map_err(|_| anyhow!("input thread stopped"))
+    }
+
+    fn release_all(&mut self) {
+        if let Some(commands) = &self.commands {
+            let _ = commands.send(Command::ReleaseAll);
+        }
+    }
+}
+
+impl Drop for WinInjector {
+    fn drop(&mut self) {
+        drop(self.commands.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Input thread: attaches to the input desktop, injects queued events in
+/// order and lifts held input once the injector is dropped.
+fn run(index: usize, commands: Receiver<Command>) {
+    let mut input_desktop = InputDesktop::for_current_thread();
+    let _ = input_desktop.attach();
+    let mut injector = Injector::new(index, input_desktop);
+    for command in commands {
+        match command {
+            Command::Event(event) => injector.handle(event),
+            Command::ReleaseAll => injector.release_all(),
+        }
+    }
+    injector.release_all();
+    tracing::debug!(display = index, "input thread exiting");
+}
+
+impl Injector {
+    fn new(index: usize, input_desktop: InputDesktop) -> Self {
+        let mut injector = Injector {
+            input_desktop,
+            index,
             device: None,
             desktop: VirtualRect::default(),
             display: None,
@@ -103,10 +184,11 @@ impl WinInjector {
             state: InputState::default(),
             wheel: WheelConverter::default(),
             blocked: false,
+            error_logged: false,
         };
         injector.reload(virtual_screen());
         tracing::info!(
-            display = selected.index,
+            display = index,
             device = ?injector.device,
             rect = ?injector.display,
             desktop = ?injector.desktop,
@@ -145,15 +227,28 @@ impl WinInjector {
         self.display = display;
     }
 
-    /// Sends `inputs` and logs when Windows starts or stops refusing them.
-    /// Refusal shows up for the secure desktop (lock screen, UAC) and other
-    /// sessions; UIPI may also drop input to elevated windows with no error.
+    /// Sends `inputs` on the input desktop, attaching again and retrying once
+    /// when Windows refuses them, and logs when it starts or stops refusing.
+    /// Refusal shows up for a secure desktop the host cannot open (running as
+    /// the user) and other sessions; UIPI may also drop input to elevated
+    /// windows with no error.
     fn post(&mut self, inputs: &[INPUT]) {
-        let sent = send(inputs);
+        if self.input_desktop.changed() {
+            let _ = self.input_desktop.attach();
+        }
+        let mut error = WIN32_ERROR(0);
+        let input_desktop = &mut self.input_desktop;
+        let send_from = |start: usize| {
+            let accepted = send(&inputs[start..]);
+            if accepted < inputs.len() - start {
+                // SAFETY: reads this thread's last error, set by SendInput.
+                error = unsafe { GetLastError() };
+            }
+            accepted
+        };
+        let sent = send_with_reattach(inputs.len(), send_from, || input_desktop.attach().is_ok());
         let refused = sent < inputs.len();
         if refused && !self.blocked {
-            // SAFETY: reads this thread's last error.
-            let error = unsafe { GetLastError() };
             tracing::warn!(sent, requested = inputs.len(), ?error, "SendInput refused input (secure desktop or UIPI)");
         } else if !refused && self.blocked {
             tracing::info!("SendInput accepts input again");
@@ -198,9 +293,16 @@ impl WinInjector {
             self.post(&[key_input(scan, extended, down)]);
         }
     }
-}
 
-impl InputInjector for WinInjector {
+    fn handle(&mut self, event: InputEvent) {
+        let Err(e) = self.inject(event) else { return };
+        if std::mem::replace(&mut self.error_logged, true) {
+            tracing::debug!(error = %e, ?event, "input injection failed");
+        } else {
+            tracing::warn!(error = %e, ?event, "input injection failed");
+        }
+    }
+
     fn inject(&mut self, event: InputEvent) -> Result<()> {
         match event {
             InputEvent::MouseMove { x, y } => return self.mouse_move(x, y),

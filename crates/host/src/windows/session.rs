@@ -5,7 +5,7 @@
 
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, UOI_NAME,
+    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
 };
 use sshr_proto::win_str::from_wide;
 use windows::Win32::Foundation::HANDLE;
@@ -47,13 +47,23 @@ impl SessionState {
     }
 }
 
-fn input_desktop_name() -> Option<String> {
+/// Name of the desktop receiving input (`Default`, `Winlogon`,
+/// `Screen-saver`); `None` when it cannot be opened.
+pub(crate) fn input_desktop_name() -> Option<String> {
     // SAFETY: plain call; the handle is closed below.
     let desktop = unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }.ok()?;
+    let name = desktop_name(desktop);
+    // SAFETY: `desktop` came from OpenInputDesktop and is closed once.
+    let _ = unsafe { CloseDesktop(desktop) };
+    name
+}
+
+/// Name of an open desktop.
+pub(crate) fn desktop_name(desktop: HDESK) -> Option<String> {
     let mut buf = [0u16; 256];
     let mut needed = 0;
-    // SAFETY: `buf` is writable for its full byte size.
-    let name = unsafe {
+    // SAFETY: `desktop` is an open handle; `buf` is writable for its full byte size.
+    unsafe {
         GetUserObjectInformationW(
             HANDLE(desktop.0),
             UOI_NAME,
@@ -61,9 +71,7 @@ fn input_desktop_name() -> Option<String> {
             std::mem::size_of_val(&buf) as u32,
             Some(&mut needed),
         )
-    };
-    // SAFETY: `desktop` came from OpenInputDesktop and is closed once.
-    let _ = unsafe { CloseDesktop(desktop) };
-    name.ok()?;
+    }
+    .ok()?;
     Some(from_wide(&buf))
 }

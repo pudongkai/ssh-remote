@@ -2,8 +2,10 @@
 //! the selected output, copies new frames into a CPU-readable texture,
 //! converts them (`convert.rs`) and writes them into the latest-frame slot.
 //! Lost duplications (mode change, full-screen program, desktop switch) are
-//! rebuilt, waiting longer after each failure; while the lock screen or a UAC
-//! prompt is shown the client gets `CaptureBlocked`, then `CaptureResumed`.
+//! rebuilt, waiting longer after each failure. Before each build the thread
+//! moves to the input desktop (`desktop.rs`), so a host running as SYSTEM
+//! shows the lock screen and UAC prompts; a host running as the user cannot
+//! open them, and the client gets `CaptureBlocked`, then `CaptureResumed`.
 //! The cursor is not drawn: the client shows its own.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -30,6 +32,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use super::convert::{bgra_to_i420, Bgra, Rotation};
+use super::desktop::InputDesktop;
 use super::displays;
 use super::session::SessionState;
 use crate::platform::{CaptureConfig, CaptureHandle, FrameSource, Notices};
@@ -137,11 +140,12 @@ struct Worker {
 
 impl Worker {
     fn run(mut self) {
+        let mut desktop = InputDesktop::for_current_thread();
         let mut duplication: Option<Duplication> = None;
         while self.keep_running() {
             let result = match duplication.as_mut() {
                 Some(dup) => self.capture_once(dup),
-                None => self.open().map(|dup| duplication = Some(dup)),
+                None => self.open(&mut desktop).map(|dup| duplication = Some(dup)),
             };
             match result {
                 Ok(()) => self.failures = 0,
@@ -167,7 +171,11 @@ impl Worker {
         matches!(self.stop.recv_timeout(duration), Err(RecvTimeoutError::Timeout)) && !self.slot.is_closed()
     }
 
-    fn open(&mut self) -> Result<Duplication, Failure> {
+    /// Builds the duplication on the input desktop. When that desktop cannot
+    /// be opened (a secure desktop while running as the user) the thread
+    /// stays where it is and the build reports access denied as before.
+    fn open(&mut self, desktop: &mut InputDesktop) -> Result<Duplication, Failure> {
+        let _ = desktop.attach();
         let dup = Duplication::open(&self.device, self.max_width)?;
         self.set_blocked(false);
         Ok(dup)

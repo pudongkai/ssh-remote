@@ -61,6 +61,10 @@ VIAddVersionKey /LANG=0 "LegalCopyright" "${APP_NAME}"
 ; 1 when this user's host task existed before the upgrade, so it is set up
 ; again for the new files.
 Var HostWasEnabled
+; 1 when the system service SSHRemoteHost exists. It runs its own copy of
+; sshr.exe in Program Files, so it is neither stopped nor uninstalled here;
+; `host install` updates that copy after the files are replaced.
+Var SystemService
 
 ; Runs `sshr.exe <args>` from the install folder, logging its output.
 !macro RunSshr ARGS
@@ -97,7 +101,8 @@ Var HostWasEnabled
 !insertmacro DefineWaitUntilClosed ""
 !insertmacro DefineWaitUntilClosed "un."
 
-; Uses the same task name and check as `sshr host install` (schtasks /Query).
+; Uses the same task name and check as `sshr host install` (schtasks /Query);
+; `sc query` fails for a service that does not exist, also for standard users.
 Function DetectHost
     StrCpy $HostWasEnabled 0
     ReadEnvStr $1 USERNAME
@@ -107,20 +112,50 @@ Function DetectHost
         StrCpy $HostWasEnabled 1
     ${EndIf}
     DetailPrint "被控服务之前已启用：$HostWasEnabled"
+    StrCpy $SystemService 0
+    nsExec::Exec 'sc.exe query SSHRemoteHost'
+    Pop $0
+    ${If} $0 == 0
+        StrCpy $SystemService 1
+    ${EndIf}
+    DetailPrint "已安装系统服务：$SystemService"
 FunctionEnd
 
-; Stops the old service so its files can be replaced.
+; Stops the old host so its files can be replaced. With the system service
+; only a leftover task of this user can hold them; it is ended, not deleted,
+; since `host uninstall` would remove the system service too.
 Function StopOldHost
-    ${If} ${FileExists} "$INSTDIR\sshr.exe"
+    ${If} $SystemService == 1
+        ${If} $HostWasEnabled == 1
+            ReadEnvStr $1 USERNAME
+            nsExec::ExecToLog 'schtasks.exe /End /TN "SSHRemote Host ($1)"'
+            Pop $0
+        ${EndIf}
+    ${ElseIf} ${FileExists} "$INSTDIR\sshr.exe"
         !insertmacro RunSshr "host uninstall"
     ${EndIf}
 FunctionEnd
 
+; Task mode only: the system service keeps running its own copy meanwhile.
 Function RestoreHost
+    ${If} $SystemService == 1
+        Return
+    ${EndIf}
     ${If} $HostWasEnabled == 1
         !insertmacro RunSshr "host install"
         ${If} $0 != 0
             MessageBox MB_OK|MB_ICONEXCLAMATION "被控服务没能重新启用。请打开 SSHRemote，在“本机被控”里点“启用被控”。" /SD IDOK
+        ${EndIf}
+    ${EndIf}
+FunctionEnd
+
+; Copies the new sshr.exe to the system service (one UAC prompt). When the
+; prompt is declined, the service keeps running the old version.
+Function UpdateSystemService
+    ${If} $SystemService == 1
+        !insertmacro RunSshr "host install"
+        ${If} $0 != 0
+            MessageBox MB_OK|MB_ICONEXCLAMATION "被控系统服务没有更新到新版本（需要管理员账户在“用户账户控制”窗口里点“是”），旧版本仍在运行。可以稍后打开 SSHRemote，在“本机被控”里点“启用被控”再试。" /SD IDOK
         ${EndIf}
     ${EndIf}
 FunctionEnd
@@ -159,10 +194,12 @@ Section "Install"
 
     ; Point the service at the new files (no-op when it was never enabled).
     Call RestoreHost
+    Call UpdateSystemService
 SectionEnd
 
 Section "Uninstall"
     SetShellVarContext current
+    ; Removes this user's task, and the system service if there is one (one UAC prompt).
     ${If} ${FileExists} "$INSTDIR\sshr.exe"
         !insertmacro RunSshr "host uninstall"
     ${EndIf}

@@ -5,6 +5,7 @@
 #[cfg(windows)]
 mod capture;
 pub mod convert;
+pub mod desktop;
 pub mod displays;
 #[cfg(windows)]
 pub mod dpi;

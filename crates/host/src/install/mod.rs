@@ -1,5 +1,6 @@
-//! Keeps the host service running in the user's desktop session: a
-//! LaunchAgent on macOS, a scheduled task that starts at logon on Windows.
+//! Keeps the host service running: a LaunchAgent in the user's session on
+//! macOS; on Windows the system service for administrators, otherwise a
+//! scheduled task that starts at logon in the user's desktop session.
 //!
 //! Both offer `install`, `uninstall`, `service_running`, `service_outdated`
 //! and `Layout`. The task XML is rendered on every platform so it can be
@@ -21,7 +22,10 @@ use anyhow::{Context, Result};
 pub use macos::*;
 pub use windows::{render_task_xml, task_name};
 #[cfg(windows)]
-pub use windows::{install, service_outdated, service_running, task_registered, uninstall, Layout};
+pub use windows::{
+    account_is_admin, install, installed_exe, installed_version, service_outdated, service_running,
+    system_service_state, task_registered, uninstall, Layout,
+};
 
 /// How long to wait for the local sshd to answer.
 const SSHD_PROBE: Duration = Duration::from_millis(300);

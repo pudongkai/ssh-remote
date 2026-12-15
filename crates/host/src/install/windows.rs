@@ -1,17 +1,18 @@
-//! Windows: a scheduled task, registered with `schtasks.exe /XML`, runs
-//! `SSHRemote.exe host serve` at the user's logon in their desktop session.
-//!
-//! A Windows service would run in session 0 without access to the desktop,
-//! and the task can be started, stopped and restarted on failure without
-//! administrator rights. For an administrator the task runs elevated, so
-//! that input reaches programs running as administrator too; registering or
-//! deleting such a task takes one UAC prompt (`elevate`). The XML is rendered
-//! here on every platform; the task control in `service` only builds on Windows.
+//! Windows: for an administrator, the system service `SSHRemoteHost`
+//! (`system_service`) runs a copy of `sshr.exe` from Program Files as
+//! LocalSystem, which also reaches the lock screen and UAC prompts; setting
+//! it up takes one UAC prompt (`elevate`). For a standard user, a scheduled
+//! task, registered with `schtasks.exe /XML`, runs `SSHRemote.exe host serve`
+//! at the user's logon in their desktop session and needs no administrator
+//! rights. The task XML, command lines and version comparison are plain Rust
+//! and build on every platform; the control in `service` only builds on Windows.
 
 #[cfg(windows)]
 mod elevate;
 #[cfg(windows)]
 mod service;
+#[cfg(windows)]
+mod system_service;
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,50 @@ use sshr_proto::paths::{WINDOWS_CONSOLE_EXE as CONSOLE_EXE, WINDOWS_GUI_EXE as G
 use super::xml_escape;
 
 #[cfg(windows)]
-pub use service::{install, service_outdated, service_running, task_registered, uninstall, Layout};
+pub use service::{account_is_admin, install, service_outdated, service_running, task_registered, uninstall, Layout};
+#[cfg(windows)]
+pub use system_service::{installed_exe, installed_version, state as system_service_state};
+
+/// How `sshr.exe`, the copy the system service runs, reaches the host commands.
+const CONSOLE_HOST_PREFIX: &str = "host";
+
+/// Arguments after the executable on the system service's command line.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn system_service_args() -> [&'static str; 2] {
+    [CONSOLE_HOST_PREFIX, "service"]
+}
+
+/// Arguments that make the installed copy print its version.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn version_args() -> [&'static str; 2] {
+    [CONSOLE_HOST_PREFIX, "--version"]
+}
+
+/// The version in the output of `--version` (`sshr-host 0.3.0`): its last
+/// word, when that starts with a digit.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn version_in_output(text: &str) -> Option<&str> {
+    text.split_whitespace().last().filter(|word| word.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether version `ours` is strictly newer than `installed`. Dot-separated
+/// parts are compared as numbers from the left, a missing part counts as 0,
+/// and anything after a part's leading digits (`-beta`) is ignored.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn version_newer(ours: &str, installed: &str) -> bool {
+    let parts = |v: &str| -> Vec<u64> {
+        v.split('.')
+            .map(|part| {
+                let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse().unwrap_or(0)
+            })
+            .collect()
+    };
+    let (a, b) = (parts(ours), parts(installed));
+    let len = a.len().max(b.len());
+    let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
+    (0..len).map(|i| at(&a, i).cmp(&at(&b, i))).find(|o| o.is_ne()) == Some(std::cmp::Ordering::Greater)
+}
 
 /// The task lives in the root folder, where a standard user may create
 /// tasks; the user name keeps tasks of several users on one machine apart.
@@ -179,6 +223,33 @@ mod tests {
         assert_eq!(service_exe(upper, |p| p == Path::new("C:/Programs/SSHRemote").join(GUI_EXE)), gui);
         let host = Path::new("C:/Programs/SSHRemote/sshr-host.exe");
         assert_eq!(service_exe(host, |_| true), host);
+    }
+
+    #[test]
+    fn system_service_runs_the_host_commands_of_sshr_exe() {
+        assert_eq!(system_service_args(), ["host", "service"]);
+        assert_eq!(version_args(), ["host", "--version"]);
+    }
+
+    #[test]
+    fn reads_the_version_from_version_output() {
+        assert_eq!(version_in_output("sshr-host 0.3.0\n"), Some("0.3.0"));
+        assert_eq!(version_in_output("sshr host 1.2.10-beta"), Some("1.2.10-beta"));
+        assert_eq!(version_in_output(""), None);
+        assert_eq!(version_in_output("error: unexpected argument"), None);
+    }
+
+    #[test]
+    fn only_a_strictly_newer_version_is_newer() {
+        assert!(version_newer("0.3.1", "0.3.0"));
+        assert!(version_newer("0.10.0", "0.9.9"));
+        assert!(version_newer("1.0", "0.99.99"));
+        assert!(version_newer("0.3.0.1", "0.3.0"));
+        assert!(!version_newer("0.3.0", "0.3.0"));
+        assert!(!version_newer("0.3", "0.3.0"));
+        assert!(!version_newer("0.3.0", "0.4.0"));
+        assert!(!version_newer("0.3.0-beta", "0.3.0"));
+        assert!(version_newer("0.3.1-beta", "0.3.0"));
     }
 
     #[test]

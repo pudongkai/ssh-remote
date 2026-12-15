@@ -17,6 +17,9 @@ pub struct HostCheck {
     pub words: (&'static str, &'static str),
     /// Where the user can fix a failing check.
     pub fix: Option<SettingsPane>,
+    /// A failing advisory check limits what a controller can do but does not
+    /// keep this computer from being controlled.
+    pub advisory: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -27,9 +30,9 @@ pub struct HostStatus {
 }
 
 impl HostStatus {
-    /// Running with every check passing.
+    /// Running with every check passing, advisory checks aside.
     pub fn ready(&self) -> bool {
-        self.running && self.checks.iter().all(|c| c.ok)
+        self.running && self.checks.iter().all(|c| c.ok || c.advisory)
     }
 }
 
@@ -75,13 +78,14 @@ pub fn spawn(op: HostOp, reply: impl FnOnce(HostReply) + Send + 'static) {
 
 fn query() -> HostStatus {
     let running = install::service_running();
-    let mut checks = vec![HostCheck { name: "后台服务", ok: running, words: ("运行中", "未运行"), fix: None }];
+    let mut checks = vec![HostCheck { name: "后台服务", ok: running, words: ("运行中", "未运行"), fix: None, advisory: false }];
     checks.extend(platform::checks());
     checks.push(HostCheck {
         name: "远程登录（SSH）",
         ok: install::sshd_listening(),
         words: ("已开启", "未开启"),
         fix: Some(SettingsPane::RemoteLogin),
+        advisory: false,
     });
     HostStatus { running, checks }
 }
@@ -92,6 +96,13 @@ fn restart_if_outdated() -> Option<Result<String, String>> {
     if !install::service_running() || !install::service_outdated() {
         return None;
     }
+    // Updating may show a UAC prompt, and the window refreshes whenever it
+    // regains focus, so a declined prompt must not come back at once.
+    #[cfg(windows)]
+    if UPDATE_TRIED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("host service is outdated, update already tried in this run");
+        return None;
+    }
     tracing::info!("host service runs an older build, restarting it");
     Some(
         platform::install_service()
@@ -99,6 +110,10 @@ fn restart_if_outdated() -> Option<Result<String, String>> {
             .map_err(|e| format!("重启被控服务失败：{e:#}")),
     )
 }
+
+/// Whether this run already tried to update an outdated service.
+#[cfg(windows)]
+static UPDATE_TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn disable() -> Result<String, String> {
     install::uninstall(&[HOST_COMMAND]).map_err(|e| format!("停止被控服务失败：{e:#}"))?;
@@ -130,6 +145,29 @@ fn enabled_message(missing: &[&str]) -> String {
     format!("服务已启动，但还有问题：{}", missing.join("；"))
 }
 
+/// What the system service adds over the scheduled task, and its limit.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SYSTEM_SERVICE_NOTE: &str = "锁屏、UAC 和登录界面也能远程操作；注销或切换用户时连接会断开，需要重新连接。";
+
+/// The scheduled task runs as this account, which cannot reach the lock
+/// screen or UAC prompts unless it is an administrator.
+#[cfg_attr(not(windows), allow(dead_code))]
+const NOT_ADMIN_NOTE: &str = "当前账户不是管理员：锁屏、UAC 和登录界面无法远程操作";
+
+/// Text for the result of enabling on Windows: `enabled_message` and what
+/// the way the host runs means for the controller.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_enabled_message(system_service: bool, admin: bool, missing: &[&str]) -> String {
+    let text = enabled_message(missing);
+    let note = match (system_service, admin) {
+        (true, _) => SYSTEM_SERVICE_NOTE.to_string(),
+        (false, false) => format!("{NOT_ADMIN_NOTE}。"),
+        (false, true) => return text,
+    };
+    let separator = if text.ends_with('。') { "" } else { "。" };
+    format!("{text}{separator}{note}")
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use sshr_host::install;
@@ -146,12 +184,14 @@ mod platform {
                 ok: permissions::screen_capture_granted(),
                 words: ("已允许", "未允许"),
                 fix: Some(SettingsPane::ScreenRecording),
+                advisory: false,
             },
             HostCheck {
                 name: "辅助功能",
                 ok: permissions::accessibility_trusted(),
                 words: ("已允许", "未允许"),
                 fix: Some(SettingsPane::Accessibility),
+                advisory: false,
             },
         ]
     }
@@ -206,11 +246,12 @@ mod platform {
 mod platform {
     use sshr_host::install;
     use sshr_host::windows::session::SessionState;
+    use sshr_host::windows::system_paths::system_service_installed;
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    use super::HostCheck;
+    use super::{HostCheck, NOT_ADMIN_NOTE};
     use crate::cli::HOST_COMMAND;
 
     /// ShellExecute reports success with a value above this.
@@ -218,11 +259,22 @@ mod platform {
 
     const NOT_ON_CONSOLE: &str = "当前是远程桌面会话或 session 0";
 
-    /// There are no permissions to grant; the service must run in the
-    /// session shown on this computer's screen.
+    /// There are no permissions to grant. The system service follows the
+    /// console by itself; the task must run in the session shown on this
+    /// computer's screen, and reaches the lock screen and UAC prompts only
+    /// for an administrator.
     pub fn checks() -> Vec<HostCheck> {
+        if system_service_installed() {
+            let running = install::service_running();
+            return vec![HostCheck { name: "系统服务", ok: running, words: ("运行中", "未运行"), fix: None, advisory: false }];
+        }
         let on_console = SessionState::current().on_console();
-        vec![HostCheck { name: "桌面会话", ok: on_console, words: ("正常", NOT_ON_CONSOLE), fix: None }]
+        let mut checks =
+            vec![HostCheck { name: "桌面会话", ok: on_console, words: ("正常", NOT_ON_CONSOLE), fix: None, advisory: false }];
+        if !install::account_is_admin() {
+            checks.push(HostCheck { name: "锁屏与 UAC", ok: false, words: ("可远程操作", NOT_ADMIN_NOTE), fix: None, advisory: true });
+        }
+        checks
     }
 
     pub fn install_service() -> anyhow::Result<()> {
@@ -235,8 +287,9 @@ mod platform {
     /// computers from connecting.
     pub fn enable() -> Result<String, String> {
         install_service().map_err(|e| format!("启动被控服务失败：{e:#}"))?;
+        let system_service = system_service_installed();
         let mut missing = Vec::new();
-        if !SessionState::current().on_console() {
+        if !system_service && !SessionState::current().on_console() {
             missing.push("当前是远程桌面会话或 session 0，被控服务看不到这台电脑屏幕上的桌面，请在本机登录后再启用");
         }
         if !install::sshd_listening() {
@@ -245,7 +298,7 @@ mod platform {
                  再由管理员在“服务”里把 sshd 设为自动启动并启动它",
             );
         }
-        Ok(super::enabled_message(&missing))
+        Ok(super::windows_enabled_message(system_service, install::account_is_admin(), &missing))
     }
 
     pub fn open_url(url: &str) -> std::io::Result<()> {
@@ -273,10 +326,24 @@ mod tests {
 
     #[test]
     fn ready_needs_service_and_every_check() {
-        let check = |ok| HostCheck { name: "x", ok, words: ("好", "坏"), fix: None };
+        let check = |ok| HostCheck { name: "x", ok, words: ("好", "坏"), fix: None, advisory: false };
         assert!(HostStatus { running: true, checks: vec![check(true), check(true)] }.ready());
         assert!(!HostStatus { running: true, checks: vec![check(true), check(false)] }.ready());
         assert!(!HostStatus { running: false, checks: vec![check(true)] }.ready());
+        let advisory = HostCheck { advisory: true, ..check(false) };
+        assert!(HostStatus { running: true, checks: vec![check(true), advisory.clone()] }.ready());
+        assert!(!HostStatus { running: false, checks: vec![advisory] }.ready());
+    }
+
+    #[test]
+    fn windows_enable_message_tells_what_the_controller_can_reach() {
+        let service = windows_enabled_message(true, true, &[]);
+        assert!(service.starts_with("被控服务已启动，可以从其他电脑连接本机。锁屏、UAC 和登录界面也能远程操作"), "{service}");
+        assert!(service.contains("注销或切换用户时连接会断开"), "{service}");
+        let task_admin = windows_enabled_message(false, true, &[]);
+        assert_eq!(task_admin, enabled_message(&[]));
+        let task_user = windows_enabled_message(false, false, &["甲"]);
+        assert_eq!(task_user, "服务已启动，但还有问题：甲。当前账户不是管理员：锁屏、UAC 和登录界面无法远程操作。");
     }
 
     #[test]
