@@ -38,6 +38,8 @@ objc2 = "0.6"
 security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]
+# Notification area icon of the home window (see tray.rs); its defaults only add Linux backends.
+tray-icon = { version = "0.28", default-features = false }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",

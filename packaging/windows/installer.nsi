@@ -97,7 +97,7 @@ Var SystemService
 
 !macro DefineWaitUntilClosed PREFIX
     Function ${PREFIX}WaitUntilClosed
-        !insertmacro WaitFileClosed "SSHRemote.exe" gui "SSHRemote 正在运行。请关闭它的窗口后点“重试”。"
+        !insertmacro WaitFileClosed "SSHRemote.exe" gui "SSHRemote 正在运行。请在任务栏右下角的托盘区找到 SSHRemote 图标，右键选“退出”后点“重试”。"
         !insertmacro WaitFileClosed "sshr.exe" console "sshr 命令行正在运行。请结束它（或关闭运行它的终端窗口）后点“重试”。"
         Push 1
     FunctionEnd

@@ -31,6 +31,7 @@ mod render;
 mod session;
 mod single_instance;
 mod theme;
+mod tray;
 mod view;
 mod widgets;
 

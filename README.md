@@ -145,7 +145,7 @@ sshr --quality standard --fps 20 --ssh-option Port=2222 user@host
 - 优先用单独安装的 `%ProgramFiles%\OpenSSH\ssh.exe`，没有就用系统自带的 `%SystemRoot%\System32\OpenSSH\ssh.exe`（Windows 10 1809 起默认安装），读的是 `%USERPROFILE%\.ssh\config`、`%USERPROFILE%\.ssh\known_hosts`。没有时按 PATH 找 `ssh.exe`，可以用 `--ssh-program` 指定。
 - 勾选“记住密码”时，密码存到 **Windows 凭据管理器**（普通凭据，名称以 `SSH Remote (ssh password)/` 开头），删除规则和 Mac 的钥匙串相同。
 - 画面窗口没有菜单栏（避免 Alt 键被本机菜单截走），画质和帧率在主界面调整，对当前连接即时生效。
-- 关闭主界面就退出程序（有连接时先断开）。重复打开会把已打开的主界面带到前台。
+- 点主界面的关闭按钮会把它最小化到托盘（任务栏右下角的 SSHRemote 图标），程序和正在进行的连接继续运行。单击或双击托盘图标重新打开主界面；要退出程序，右键托盘图标选“退出”（有连接时先断开）。重复打开会把已打开的主界面带到前台。
 - 跨系统连接时默认交换 Ctrl 和 Cmd/Win：Mac 控制 Windows 时按 Cmd+C 复制，Windows 控制 Mac 时按 Ctrl+C 复制；主界面可按主机关闭。
 - 命令行：
 

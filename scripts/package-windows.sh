@@ -136,6 +136,8 @@ SSH Remote：只走 SSH 的远程桌面（macOS / Windows）
   1. 打开 SSHRemote，在主界面输入被控端的 user@host 点“连接”。
   2. 用 ssh 密钥或密码登录；密码填在主界面的密码框里，可以记住在 Windows 凭据管理器。
   3. 命令行用法：%LOCALAPPDATA%\Programs\SSHRemote\sshr.exe user@host
+  4. 点主界面右上角的关闭按钮只会把它收到任务栏右下角的托盘图标里，程序和正在进行的
+     连接继续运行；单击托盘图标重新打开主界面，右键托盘图标选“退出”才会退出程序。
 
 被控端（被远程控制的这台 Windows 电脑）：
   1. 管理员一次性设置：设置 → 系统 → 可选功能 → 添加“OpenSSH 服务器”；

@@ -6,8 +6,9 @@
 //! and stays open after they end. On macOS closing the home window only
 //! hides it, as usual there: the app quits from the menu or with Cmd+Q in
 //! the home window (the remote window forwards Cmd+Q), and a Dock icon click
-//! shows the window again. Windows has no Dock to bring it back, so closing
-//! the home window quits there, ending the session first.
+//! shows the window again. On Windows the tray icon takes the Dock's place:
+//! closing the home window hides it while the icon is shown, and the app
+//! quits from the icon's menu, ending the session first.
 //!
 //! The remote system decides the remote command. For a host whose system is
 //! not known yet, the macOS command goes first; when a Windows shell answers
@@ -39,6 +40,7 @@ use crate::prefs::Prefs;
 use crate::remote::RemoteProcess;
 use crate::session::{Event, EventSink, Session};
 use crate::single_instance;
+use crate::tray::{self, CloseAction, Tray, TrayAction};
 use crate::view::{SessionView, ViewOptions};
 use crate::{start_session, Outcome};
 
@@ -55,6 +57,7 @@ pub enum UiEvent {
     Host(HostReply),
     /// The Dock icon was clicked, or (Windows) the app was opened again.
     Reopen,
+    Tray(TrayAction),
 }
 
 fn create_event_loop() -> Result<EventLoop<UiEvent>> {
@@ -78,7 +81,7 @@ pub fn run_cli(args: &Args) -> Result<Outcome> {
     shell.cli_result.unwrap_or_else(|| Err(anyhow!("window closed before connecting")))
 }
 
-/// Shows the home window until the user closes it (Windows) or quits.
+/// Shows the home window until the user quits.
 pub fn run_home(mut instance: single_instance::Guard) -> Result<()> {
     let event_loop = create_event_loop()?;
     let proxy = event_loop.create_proxy();
@@ -170,6 +173,8 @@ struct Shell {
     home_mode: bool,
     home: Option<Home>,
     menu: Option<SettingsMenu>,
+    /// Windows home mode: keeps the app reachable while the home window is hidden.
+    tray: Option<Tray>,
     active: Option<Active>,
     next_id: u64,
     /// Command line mode: the connection to open once the loop runs, and its result.
@@ -179,7 +184,7 @@ struct Shell {
 
 impl Shell {
     fn new(proxy: EventLoopProxy<UiEvent>, home_mode: bool) -> Shell {
-        Shell { proxy, home_mode, home: None, menu: None, active: None, next_id: 0, pending: None, cli_result: None }
+        Shell { proxy, home_mode, home: None, menu: None, tray: None, active: None, next_id: 0, pending: None, cli_result: None }
     }
 
     fn sender(&self) -> impl Fn(UiEvent) + Send + Sync + 'static {
@@ -196,6 +201,24 @@ impl Shell {
             Err(e) => tracing::warn!(error = %e, "cannot create menu bar"),
         }
         self.sync_menu();
+    }
+
+    fn install_tray(&mut self) {
+        let send = self.sender();
+        match Tray::install(move |action| send(UiEvent::Tray(action))) {
+            Ok(tray) => self.tray = Some(tray),
+            Err(e) => tracing::warn!(error = format!("{e:#}"), "cannot show tray icon, closing the home window will quit"),
+        }
+    }
+
+    fn on_tray(&mut self, event_loop: &ActiveEventLoop, action: TrayAction) {
+        match action {
+            TrayAction::Show => self.show_home(),
+            TrayAction::Quit => {
+                tracing::info!("quit from the tray icon");
+                event_loop.exit();
+            }
+        }
     }
 
     /// Checks the menu items of the session's settings, or the defaults without one.
@@ -533,16 +556,18 @@ impl Shell {
 
     fn on_home_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         match &event {
-            WindowEvent::CloseRequested if cfg!(windows) => {
-                tracing::info!("home window closed, quitting");
-                return event_loop.exit();
-            }
-            WindowEvent::CloseRequested => {
-                if let Some(home) = &self.home {
-                    home.window.window().set_visible(false);
+            WindowEvent::CloseRequested => match tray::home_close_action(self.tray.is_some()) {
+                CloseAction::Quit => {
+                    tracing::info!("home window closed, quitting");
+                    return event_loop.exit();
                 }
-                return;
-            }
+                CloseAction::Hide => {
+                    if let Some(home) = &self.home {
+                        home.window.window().set_visible(false);
+                    }
+                    return;
+                }
+            },
             WindowEvent::RedrawRequested => return self.paint_home(event_loop),
             WindowEvent::ModifiersChanged(m) => {
                 if let Some(home) = &mut self.home {
@@ -580,6 +605,9 @@ impl ApplicationHandler<UiEvent> for Shell {
             self.install_menu();
         }
         if self.home_mode && self.home.is_none() {
+            if cfg!(windows) {
+                self.install_tray();
+            }
             self.open_home(event_loop);
             self.sync_menu();
         }
@@ -605,6 +633,7 @@ impl ApplicationHandler<UiEvent> for Shell {
             UiEvent::Menu(action) => self.on_menu(event_loop, action),
             UiEvent::Host(reply) => self.on_host_reply(reply),
             UiEvent::Reopen => self.show_home(),
+            UiEvent::Tray(action) => self.on_tray(event_loop, action),
         }
     }
 
