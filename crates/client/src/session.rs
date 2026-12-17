@@ -11,7 +11,7 @@ use anyhow::Result;
 use crossbeam_channel::{bounded, select, Receiver, Sender, TrySendError};
 use sshr_clipboard::ClipboardSync;
 use sshr_proto::{
-    time, Connection, DisplayInfo, FrameReader, Hello, HelloAck, Message, NoticeKind, Os, Permissions, SendQueue,
+    time, Connection, DisplayInfo, FrameReader, Hello, HelloAck, Message, NoticeKind, Os, Permissions, ProtoError, SendQueue,
     VideoFrame, IDLE_TIMEOUT, PING_INTERVAL, PROTO_VERSION,
 };
 
@@ -41,6 +41,8 @@ pub enum EndReason {
     IdleTimeout,
     ConnectionLost(String),
     HandshakeFailed(String),
+    /// The remote command exited without writing a single byte to stdout.
+    NoOutput,
 }
 
 impl EndReason {
@@ -63,6 +65,7 @@ impl fmt::Display for EndReason {
             EndReason::IdleTimeout => write!(f, "no data from remote for {}s", IDLE_TIMEOUT.as_secs()),
             EndReason::ConnectionLost(m) => write!(f, "connection lost: {m}"),
             EndReason::HandshakeFailed(m) => write!(f, "handshake failed: {m}"),
+            EndReason::NoOutput => write!(f, "handshake failed: no output from remote"),
         }
     }
 }
@@ -183,9 +186,14 @@ impl SessionCtx {
         let reason = match reader.find_magic() {
             Err(e) => {
                 drop(stdin);
-                let reason = self.end(EndReason::HandshakeFailed(format!("no sshr stream from remote: {e}")));
+                let reason = match e {
+                    ProtoError::MagicNotFound { scanned: 0 } => EndReason::NoOutput,
+                    e => EndReason::HandshakeFailed(format!("no sshr stream from remote: {e}")),
+                };
+                // Reaped first: the UI decides from the exit code whether to
+                // retry with the Windows command at once.
                 self.process.finish(EXIT_GRACE);
-                reason
+                self.end(reason)
             }
             Ok(skipped) => {
                 tracing::info!(skipped_bytes = skipped, "found stream header");
@@ -429,6 +437,15 @@ mod tests {
         let ended = events.recv_timeout(Duration::from_secs(5)).expect("session ends by itself");
         assert!(matches!(ended, Event::Ended(EndReason::HandshakeFailed(_))));
         assert!(matches!(session.stop(), EndReason::HandshakeFailed(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_without_output_is_no_output() {
+        let (session, events) = start("sh", &["-c", "exit 1"]);
+        let ended = events.recv_timeout(Duration::from_secs(5)).expect("session ends by itself");
+        assert!(matches!(ended, Event::Ended(EndReason::NoOutput)));
+        assert_eq!(session.stop(), EndReason::NoOutput);
     }
 
     #[test]

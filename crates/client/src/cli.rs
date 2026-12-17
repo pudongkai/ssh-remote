@@ -6,6 +6,7 @@ use clap::{Parser, ValueEnum};
 use sshr_proto::{Os, Quality};
 
 use crate::remote::TransportCommand;
+use crate::session::EndReason;
 
 /// First argument that switches `sshr` to the host side (`sshr host serve` ...).
 pub const HOST_COMMAND: &str = "host";
@@ -27,6 +28,9 @@ const WINDOWS_HOST_EXE: &str = r".\AppData\Local\Programs\SSHRemote\sshr.exe";
 
 /// Install location on Windows, as told to the user.
 pub const WINDOWS_INSTALL_DIR: &str = r"%LOCALAPPDATA%\Programs\SSHRemote";
+
+/// Exit status of ssh itself when it could not connect or log in.
+const SSH_ERROR_STATUS: i32 = 255;
 
 /// cmd.exe's exit code for an unknown command.
 const CMD_NOT_FOUND: i32 = 9009;
@@ -220,14 +224,27 @@ pub fn remote_command(os: RemoteOs) -> String {
     }
 }
 
-/// Whether a failed run means the remote shell is cmd or PowerShell and did
-/// not find the command: cmd exits with 9009, which a POSIX ssh reports as
-/// its low byte (49), and PowerShell names `CommandNotFoundException`.
+/// Whether a first try with the macOS command failed because the remote
+/// shell is cmd or PowerShell: cmd exits with 9009 for an unknown command,
+/// which a POSIX ssh reports as its low byte (49), and PowerShell names
+/// `CommandNotFoundException`. Some Win32-OpenSSH builds report every cmd
+/// failure as 1, and cmd reads `/bin/sh` as a missing path, so a remote that
+/// wrote nothing and exited with any other failure than the script's own
+/// `HOST_MISSING_STATUS` or ssh's `SSH_ERROR_STATUS` counts too: a POSIX
+/// shell runs the script, which either starts the host or exits with
+/// `HOST_MISSING_STATUS`.
 /// Error messages are not compared: Windows translates them, and cmd's
 /// arrive in the console code page rather than UTF-8.
-pub fn windows_command_not_found(exit_code: Option<i32>, stderr: &[String]) -> bool {
+pub fn windows_command_not_found(reason: &EndReason, exit_code: Option<i32>, stderr: &[String]) -> bool {
+    let silent = match reason {
+        EndReason::NoOutput => true,
+        EndReason::HandshakeFailed(_) => false,
+        _ => return false,
+    };
     let code_matches = exit_code.is_some_and(|c| c == CMD_NOT_FOUND || c == CMD_NOT_FOUND & 0xFF);
-    code_matches || stderr.iter().any(|line| line.contains(POWERSHELL_NOT_FOUND))
+    let silent_failure = silent
+        && exit_code.is_some_and(|c| c != 0 && c != i32::from(HOST_MISSING_STATUS) && c != SSH_ERROR_STATUS);
+    code_matches || silent_failure || stderr.iter().any(|line| line.contains(POWERSHELL_NOT_FOUND))
 }
 
 /// `--command` runs under the local shell: `sh -c`, or on Windows `cmd /S /C "<command>"`,
@@ -336,20 +353,27 @@ mod tests {
     #[test]
     fn detects_windows_shells_without_false_alarms() {
         let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(windows_command_not_found(Some(9009), &[]));
-        assert!(windows_command_not_found(Some(49), &lines(&["'/bin/sh' \u{fffd}\u{fffd}"])));
+        let failed = EndReason::HandshakeFailed("no sshr stream from remote".into());
+        let silent = EndReason::NoOutput;
+        assert!(windows_command_not_found(&silent, Some(9009), &[]));
+        assert!(windows_command_not_found(&failed, Some(49), &lines(&["'/bin/sh' \u{fffd}\u{fffd}"])));
         let ps = lines(&["    + FullyQualifiedErrorId : CommandNotFoundException", ""]);
-        assert!(windows_command_not_found(Some(1), &ps));
+        assert!(windows_command_not_found(&failed, Some(1), &ps));
+        // cmd under Win32-OpenSSH 9.8: "path not found" for /bin/sh, exit code 1.
+        assert!(windows_command_not_found(&silent, Some(1), &lines(&["\u{fffd}\u{fffd}"])));
         let normal = [
-            (Some(255), lines(&["ssh: connect to host box port 22: Connection refused"])),
-            (Some(255), lines(&["me@box: Permission denied (publickey,password)."])),
-            (Some(127), lines(&["sshr: 被控端未安装 SSHRemote.app"])),
-            (Some(1), lines(&["Error: protocol version mismatch"])),
-            (Some(0), Vec::new()),
-            (None, Vec::new()),
+            (&silent, Some(255), lines(&["ssh: connect to host box port 22: Connection refused"])),
+            (&silent, Some(255), lines(&["me@box: Permission denied (publickey,password)."])),
+            (&silent, Some(127), lines(&["sshr: 被控端未安装 SSHRemote.app"])),
+            (&silent, Some(0), Vec::new()),
+            (&silent, None, Vec::new()),
+            (&failed, Some(1), lines(&["Error: protocol version mismatch"])),
+            (&failed, Some(0), Vec::new()),
+            (&failed, None, Vec::new()),
+            (&EndReason::LocalQuit, Some(9009), Vec::new()),
         ];
-        for (code, stderr) in normal {
-            assert!(!windows_command_not_found(code, &stderr), "{code:?} {stderr:?}");
+        for (reason, code, stderr) in normal {
+            assert!(!windows_command_not_found(reason, code, &stderr), "{reason:?} {code:?} {stderr:?}");
         }
     }
 

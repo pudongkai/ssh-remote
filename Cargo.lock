@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "sshr-client"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2679,7 +2679,7 @@ dependencies = [
 
 [[package]]
 name = "sshr-clipboard"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "sshr-host"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "sshr-proto"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "crossbeam-channel",
  "libc",

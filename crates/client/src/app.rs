@@ -37,7 +37,7 @@ use crate::launcher::{failure_message, failure_summary};
 use crate::menu::{MenuAction, SettingsMenu};
 use crate::prefs::Prefs;
 use crate::remote::RemoteProcess;
-use crate::session::{EndReason, Event, EventSink, Session};
+use crate::session::{Event, EventSink, Session};
 use crate::single_instance;
 use crate::view::{SessionView, ViewOptions};
 use crate::{start_session, Outcome};
@@ -337,9 +337,13 @@ impl Shell {
         let ended = matches!(event, Event::Ended(_));
         // A first try that hit a Windows shell is retried at once; any other
         // failure stays on screen for `EXIT_DELAY` so its reason can be read.
-        let may_retry = matches!(&event, Event::Ended(EndReason::HandshakeFailed(_)))
-            && active.args.detects_remote_os()
-            && windows_command_not_found(active.process.exit_code(), &active.process.stderr_tail().lines());
+        let may_retry = match &event {
+            Event::Ended(reason) => {
+                active.args.detects_remote_os()
+                    && windows_command_not_found(reason, active.process.exit_code(), &active.process.stderr_tail().lines())
+            }
+            _ => false,
+        };
         if let Some(view) = &mut active.view {
             view.session_event(event);
         }

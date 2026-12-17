@@ -96,7 +96,7 @@ impl Outcome {
     /// Whether the session failed because a Windows shell (cmd or
     /// PowerShell) on the remote end could not find the command.
     pub fn windows_command_missing(&self) -> bool {
-        !self.reason.is_clean() && cli::windows_command_not_found(self.exit_code, &self.stderr)
+        cli::windows_command_not_found(&self.reason, self.exit_code, &self.stderr)
     }
 }
 
