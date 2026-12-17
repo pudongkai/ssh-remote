@@ -4,8 +4,11 @@
 //! GL instance loads the vendor OpenGL driver, which on some machines (hybrid
 //! graphics laptops, old or broken drivers) fails in its DLL init and shows a
 //! system "Load library failed with error 1114" box before wgpu can fall back.
-//! DX12/Vulkan cover practically every Windows 10/11 machine; GL is only tried
-//! when neither gives an adapter. `WGPU_BACKEND` still overrides the choice.
+//! Vulkan is tried only after DX12 for the same reason: creating a Vulkan
+//! instance loads the vendor Vulkan driver, and some Intel drivers crash the
+//! process inside it. DX12 covers practically every Windows 10/11 machine;
+//! GL is only tried when neither gives an adapter. `WGPU_BACKEND` still
+//! overrides the choice.
 
 use std::sync::Arc;
 
@@ -51,5 +54,5 @@ fn backend_attempts() -> Vec<wgpu::Backends> {
     if std::env::var_os("WGPU_BACKEND").is_some() || !cfg!(windows) {
         return vec![wgpu::Backends::all()];
     }
-    vec![wgpu::Backends::DX12 | wgpu::Backends::VULKAN, wgpu::Backends::GL]
+    vec![wgpu::Backends::DX12, wgpu::Backends::VULKAN, wgpu::Backends::GL]
 }
