@@ -6,6 +6,7 @@ private enum Route: Hashable {
     case licenses
     case sessions(HostController)
     case session(HostController, OpenSession)
+    case progress(HostController, WatchedSession)
 }
 
 extension HostController: Hashable {
@@ -22,7 +23,7 @@ struct RootView: View {
             if let controller = app.controller {
                 ConnectedView(controller: controller, onOpen: { app.remember(session: $0?.id) })
             } else {
-                Screens(controller: nil, open: nil)
+                Screens(controller: nil, open: nil, watched: nil)
             }
         }
         .tint(.brand)
@@ -37,7 +38,7 @@ private struct ConnectedView: View {
     let onOpen: (OpenSession?) -> Void
 
     var body: some View {
-        Screens(controller: controller, open: controller.open)
+        Screens(controller: controller, open: controller.open, watched: controller.watched)
             .onChange(of: controller.open, perform: onOpen)
             .hostDialogs(controller, active: !controller.choosing)
     }
@@ -47,6 +48,7 @@ private struct Screens: View {
     @EnvironmentObject private var app: AppModel
     let controller: HostController?
     let open: OpenSession?
+    let watched: WatchedSession?
 
     var body: some View {
         NavigationStack(path: Binding(get: { path }, set: goBack)) {
@@ -56,6 +58,7 @@ private struct Screens: View {
                 case .licenses: LicensesView()
                 case .sessions(let controller): SessionListView(controller: controller)
                 case .session(let controller, let session): SessionView(controller: controller, session: session)
+                case .progress(let controller, let watched): SessionProgressView(controller: controller, watched: watched)
                 }
             }
         }
@@ -68,7 +71,9 @@ private struct Screens: View {
         case .licenses: return [.licenses]
         case .sessions:
             guard let controller else { return [] }
-            return [.sessions(controller)] + (open.map { [.session(controller, $0)] } ?? [])
+            if let open { return [.sessions(controller), .session(controller, open)] }
+            if let watched { return [.sessions(controller), .progress(controller, watched)] }
+            return [.sessions(controller)]
         }
     }
 
@@ -78,6 +83,7 @@ private struct Screens: View {
             if app.screen != .hosts { app.show(.hosts) }
         } else if new.count < path.count {
             controller?.closeSession()
+            controller?.stopWatching()
         }
     }
 }

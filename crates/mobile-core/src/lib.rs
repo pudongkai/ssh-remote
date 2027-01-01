@@ -16,11 +16,14 @@ use std::sync::{Arc, LazyLock};
 pub use keys::{generate_ed25519, KeyPair};
 pub use logging::{init_logging, LogSink};
 pub use sshr_proto::term::reconnect::Failure;
-pub use sshr_proto::term::{ErrorCode, HistoryItem, SessionInfo, SessionKind, SessionState};
+pub use sshr_proto::term::{
+    ErrorCode, ExternalProcess, ExternalSession, ExternalStatus, HistoryItem, ProgressItem, ProgressKind, ProgressState,
+    SessionInfo, SessionKind, SessionState,
+};
 use sshr_proto::TermMessage;
 use tokio::runtime::Runtime;
 
-use client::Shared;
+use client::{Shared, TakeOver};
 
 uniffi::setup_scaffolding!();
 
@@ -78,6 +81,33 @@ pub struct UnsentText {
     pub text: String,
 }
 
+/// A Claude session that runs elsewhere on the host, with the texts that
+/// describe it to the user.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ExternalInfo {
+    pub session: ExternalSession,
+    /// Where it runs.
+    pub source: String,
+    /// `None` if it is not known what it is doing.
+    pub status: Option<String>,
+    /// Warning that other processes use the same Claude session.
+    pub shared: Option<String>,
+    /// What the user has to agree to before `Client::take_over`.
+    pub take_over_prompt: String,
+}
+
+/// News about the process given to `Client::open_progress`. They apply to the
+/// entries on screen in the order of the fields.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProgressUpdate {
+    pub process: ExternalProcess,
+    pub state: ProgressState,
+    pub cleared: bool,
+    /// Number of oldest entries to remove.
+    pub dropped: u32,
+    pub added: Vec<ProgressItem>,
+}
+
 /// Receives what happens on a connection, one call at a time. A slow call
 /// delays the ones after it; the host then skips ahead to a new snapshot.
 /// Implementations may call the `Client`, and must not throw.
@@ -86,11 +116,23 @@ pub trait Listener: Send + Sync {
     fn on_state(&self, state: ConnectionState);
     /// The complete list, after every change.
     fn on_sessions(&self, sessions: Vec<SessionInfo>);
+    /// Past sessions except those that run elsewhere; also after a change of
+    /// `on_external` that affects them.
     fn on_history(&self, items: Vec<HistoryItem>);
+    /// Claude sessions that run elsewhere on the host, one entry for each
+    /// process: the complete list, after every change. Stays empty if the
+    /// host does not know about them.
+    fn on_external(&self, sessions: Vec<ExternalInfo>);
+    fn on_progress(&self, update: ProgressUpdate);
+    /// `Client::take_over` did not work, or its result was lost with the
+    /// connection and no session appeared within half a minute after the
+    /// reconnect. Success is reported by `on_opened`.
+    fn on_take_over_failed(&self, claude_session_id: String, message: String);
     /// `entries` are names of the subdirectories of `path`.
     fn on_dirs(&self, recent: Vec<String>, path: Option<String>, entries: Vec<String>);
-    /// A session started by `create` or `restart`; its snapshot follows. It
-    /// may have another size than this device, which `Client::resize` changes.
+    /// A session started by `create`, `restart` or `take_over`; its snapshot
+    /// follows. It may have another size than this device, which
+    /// `Client::resize` changes.
     fn on_opened(&self, session: SessionInfo);
     /// Replaces everything the terminal showed before.
     fn on_snapshot(&self, id: u64, data: Vec<u8>);
@@ -201,6 +243,25 @@ impl Client {
         self.shared.request(TermMessage::Restart { id })
     }
 
+    /// Follows what a process of `Listener::on_external` does, instead of the
+    /// one followed before. Starts without entries. Without a connection this
+    /// happens as soon as there is one.
+    pub fn open_progress(&self, process: ExternalProcess) -> bool {
+        self.shared.open_progress(process)
+    }
+
+    pub fn close_progress(&self) -> bool {
+        self.shared.close_progress()
+    }
+
+    /// Ends `process`, which the user agreed to, and continues its Claude
+    /// session in a session of the host. Takes up to half a minute; answered
+    /// by `Listener::on_opened` or `Listener::on_take_over_failed`, also if
+    /// the connection is lost meanwhile.
+    pub fn take_over(&self, claude_session_id: String, process: ExternalProcess, cols: u16, rows: u16) -> bool {
+        self.shared.take_over(TakeOver { claude_session_id, process, cols, rows })
+    }
+
     /// Ends a session and removes it from the list. Not named `close`, which
     /// in Kotlin releases the object.
     pub fn close_session(&self, id: u64) -> bool {
@@ -268,4 +329,54 @@ pub struct HistoryItem {
     pub title: String,
     pub updated_at: u64,
     pub active_session: Option<u64>,
+}
+
+#[uniffi::remote(Record)]
+pub struct ExternalProcess {
+    pub pid: u32,
+    pub started_at: u64,
+}
+
+#[uniffi::remote(Enum)]
+pub enum ExternalStatus {
+    Busy,
+    Idle,
+    Waiting,
+    Unknown,
+}
+
+#[uniffi::remote(Record)]
+pub struct ExternalSession {
+    pub process: ExternalProcess,
+    pub claude_session_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub app: String,
+    pub status: ExternalStatus,
+    pub active_session: Option<u64>,
+    pub take_over_blocked: Option<String>,
+}
+
+#[uniffi::remote(Enum)]
+pub enum ProgressKind {
+    User,
+    Assistant,
+    Tool,
+    ToolError,
+    Notice,
+}
+
+#[uniffi::remote(Record)]
+pub struct ProgressItem {
+    pub at: u64,
+    pub kind: ProgressKind,
+    pub text: String,
+}
+
+#[uniffi::remote(Enum)]
+pub enum ProgressState {
+    Live,
+    NoRecord,
+    Unreadable,
+    Ended,
 }

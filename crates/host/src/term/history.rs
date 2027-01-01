@@ -50,9 +50,19 @@ impl History {
         self.projects.is_dir() && self.file(session_id).is_none()
     }
 
-    fn file(&self, session_id: &str) -> Option<PathBuf> {
+    /// Directory the session was started in, which is where Claude Code can
+    /// resume it.
+    pub fn cwd(&self, session_id: &str) -> Option<String> {
+        read_head(&self.file(session_id)?).ok()?.cwd
+    }
+
+    /// The session's conversation. Of several files in different projects the
+    /// newest one counts.
+    pub fn file(&self, session_id: &str) -> Option<PathBuf> {
         let name = format!("{session_id}.jsonl");
-        subdirs(&self.projects).map(|dir| dir.join(&name)).find(|path| path.is_file())
+        let modified = |path: &PathBuf| fs::metadata(path).ok().filter(|meta| meta.is_file())?.modified().ok();
+        let files = subdirs(&self.projects).map(|dir| dir.join(&name)).filter_map(|path| Some((modified(&path)?, path)));
+        files.max().map(|(_, path)| path)
     }
 }
 
@@ -133,18 +143,22 @@ fn read_head(path: &Path) -> io::Result<Head> {
     Ok(head)
 }
 
-/// Start of a question typed by the user. Records Claude Code adds itself
-/// (command output, reminders) are marked as meta or start with a tag.
+/// Start of a question typed by the user.
 fn prompt_of(record: &Value) -> Option<String> {
+    typed_texts(record).first().map(|text| printable(text, TITLE_CHARS))
+}
+
+/// What the user typed in this record. Records Claude Code adds itself
+/// (command output, reminders) are marked as meta or start with a tag.
+pub fn typed_texts(record: &Value) -> Vec<&str> {
     if record["type"] != "user" || record["isMeta"] == true {
-        return None;
+        return Vec::new();
     }
     let content = &record["message"]["content"];
-    let text = match content.as_array() {
-        Some(parts) => parts.iter().filter(|part| part["type"] == "text").find_map(|part| typed_text(part["text"].as_str()?)),
-        None => typed_text(content.as_str()?),
-    }?;
-    Some(printable(text, TITLE_CHARS))
+    match content.as_array() {
+        Some(parts) => parts.iter().filter(|part| part["type"] == "text").filter_map(|part| typed_text(part["text"].as_str()?)).collect(),
+        None => content.as_str().and_then(typed_text).into_iter().collect(),
+    }
 }
 
 fn typed_text(text: &str) -> Option<&str> {
@@ -233,6 +247,7 @@ mod tests {
         let mut history = projects.history();
         let items: Vec<_> = history.items().iter().map(|i| (i.cwd.as_str(), i.title.as_str())).collect();
         assert_eq!(items, [("/tmp/b", "newest copy"), ("/tmp/c", "other")]);
+        assert_eq!(history.cwd(&id(1)), Some("/tmp/b".into()));
     }
 
     #[test]

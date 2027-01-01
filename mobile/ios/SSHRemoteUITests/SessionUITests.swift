@@ -93,8 +93,11 @@ final class SessionUITests: XCTestCase {
 
     func testListAndNewSession() {
         connect()
-        XCTAssertTrue(app.staticTexts["修复登录页"].exists)
         screenshot("sessions")
+        app.swipeUp()
+        XCTAssertTrue(app.staticTexts["修复登录页"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["重构解析器的历史"].exists, "it is running elsewhere")
+        app.swipeDown()
         app.buttons["新建终端"].tap()
         waitForTerminal("new")
         app.buttons["Ctrl+C"].tap()
@@ -212,6 +215,91 @@ final class SessionUITests: XCTestCase {
         back()
         app.staticTexts["整理测试的历史"].tap()
         waitForTerminal("会话 1 就绪")
+    }
+
+    /// The entries on screen, all from the same moment, and whether the last one is among them.
+    private func visibleEntries(_ list: XCUIElement) throws -> (texts: [String], atEnd: Bool) {
+        let root = try list.snapshot()
+        func texts(_ element: XCUIElementSnapshot) -> [XCUIElementSnapshot] {
+            (element.elementType == .staticText ? [element] : []) + element.children.flatMap(texts)
+        }
+        let all = texts(root).sorted { $0.frame.minY < $1.frame.minY }
+        // There are also some outside of the screen.
+        let visible = all.filter { root.frame.contains($0.frame) }
+        return (visible.map { "\($0.label) at \($0.frame.minY.rounded())" }, all.last.map { root.frame.contains($0.frame) } ?? false)
+    }
+
+    private func openElsewhere(_ title: String) {
+        app.staticTexts[title].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["只读进度，不是原终端画面；回复写完一段才会出现"].waitForExistence(timeout: 5))
+    }
+
+    private func continueSession() {
+        app.buttons["继续会话"].tap()
+        app.buttons["结束原来的并继续"].tap()
+        XCTAssertTrue(app.buttons["正在结束原来的 claude…"].waitForExistence(timeout: 4))
+    }
+
+    func testProgressOfSessionsElsewhere() {
+        connect()
+        XCTAssertTrue(app.staticTexts["其他位置运行中"].exists)
+        openElsewhere("整理依赖")
+        XCTAssertTrue(app.staticTexts["由 t3-code 启动，只能查看"].exists)
+        XCTAssertFalse(app.buttons["继续会话"].isEnabled)
+        XCTAssertTrue(app.staticTexts["对话的最后一段"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["对话的最后一段"].isHittable, "starts at the end")
+        // The gesture of the system.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)))
+        XCTAssertTrue(app.staticTexts["其他位置运行中"].waitForExistence(timeout: 5))
+
+        openElsewhere("不肯退出")
+        // The question follows what the session is doing.
+        app.buttons["继续会话"].tap()
+        let busy = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '它正在忙'")).firstMatch
+        XCTAssertTrue(busy.waitForExistence(timeout: 12))
+        XCTAssertTrue(busy.waitForNonExistence(timeout: 12))
+        screenshot("question")
+        app.buttons["取消"].tap()
+        XCTAssertTrue(busy.waitForNonExistence(timeout: 5))
+        continueSession()
+        let refused = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH '原来的 claude 还没有退出'")).firstMatch
+        XCTAssertTrue(refused.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["继续会话"].isEnabled)
+        screenshot("refused")
+    }
+
+    func testContinuingASessionFromElsewhere() throws {
+        connect()
+        openElsewhere("重构解析器")
+        let news = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH '新进展'"))
+        XCTAssertTrue(news.firstMatch.waitForExistence(timeout: 5))
+        sleep(25)
+        let list = app.tables["progress"]
+        XCTAssertTrue(try visibleEntries(list).atEnd, "follows new entries")
+        screenshot("progress")
+
+        list.swipeDown()
+        sleep(2)
+        let seen = try visibleEntries(list)
+        XCTAssertFalse(seen.atEnd)
+        sleep(3)
+        XCTAssertEqual(try visibleEntries(list).texts, seen.texts)
+        screenshot("earlier progress")
+        for _ in 0..<3 { list.swipeUp(velocity: .fast) }
+        sleep(3)
+        XCTAssertTrue(try visibleEntries(list).atEnd, "follows again at the end")
+
+        continueSession()
+        waitForTerminal("就绪")
+        screenshot("continued")
+        back()
+        XCTAssertTrue(app.staticTexts["重构解析器"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts.matching(identifier: "重构解析器").count, 1)
+        // The host starts over, for other tests.
+        app.buttons["结束并关闭会话"].firstMatch.tap()
+        app.alerts.buttons["结束会话"].tap()
+        XCTAssertEqual(app.staticTexts.matching(identifier: "重构解析器").count, 1)
     }
 
     func testRemovingAHost() {

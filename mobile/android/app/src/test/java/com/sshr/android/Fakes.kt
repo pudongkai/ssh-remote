@@ -3,6 +3,10 @@ package com.sshr.android
 import com.sshr.android.data.KeyValue
 import com.sshr.android.session.MainThread
 import com.sshr.core.ClientInterface
+import com.sshr.core.ExternalInfo
+import com.sshr.core.ExternalProcess
+import com.sshr.core.ExternalSession
+import com.sshr.core.ExternalStatus
 import com.sshr.core.SessionInfo
 import com.sshr.core.SessionKind
 import com.sshr.core.SessionState
@@ -52,6 +56,7 @@ class FakeClient : ClientInterface {
 
     override fun attach(id: ULong, cols: UShort, rows: UShort) = note("attach $id ${cols}x$rows")
     override fun closeSession(id: ULong) = note("close $id")
+    override fun closeProgress() = note("stop watching")
     override fun connect() {
         note("connect")
     }
@@ -74,12 +79,16 @@ class FakeClient : ClientInterface {
         note("network")
     }
 
+    override fun openProgress(process: ExternalProcess) = note("watch ${process.pid}")
     override fun resize(id: ULong, cols: UShort, rows: UShort) = note("resize $id ${cols}x$rows")
     override fun restart(id: ULong) = note("restart $id")
     override fun submit(id: ULong, text: String, bracketed: Boolean): Boolean {
         note("submit $id $text $bracketed")
         return submitAccepted
     }
+
+    override fun takeOver(claudeSessionId: String, process: ExternalProcess, cols: UShort, rows: UShort) =
+        note("take over $claudeSessionId ${process.pid} ${cols}x$rows")
 }
 
 fun sessionInfo(
@@ -88,4 +97,10 @@ fun sessionInfo(
     cols: Int = 40,
     rows: Int = 20,
     kind: SessionKind = SessionKind.SHELL,
-) = SessionInfo(id, kind, "/Users/me/demo", null, "demo", 0u, 0u, state, cols.toUShort(), rows.toUShort())
+    claudeSessionId: String? = null,
+) = SessionInfo(id, kind, "/Users/me/demo", claudeSessionId, "demo", 0u, 0u, state, cols.toUShort(), rows.toUShort())
+
+fun externalInfo(claudeSessionId: String, pid: UInt, blocked: String? = null, active: ULong? = null) = ExternalInfo(
+    ExternalSession(ExternalProcess(pid, 1u), claudeSessionId, "demo", "/Users/me/demo", "cli", ExternalStatus.IDLE, active, blocked),
+    "终端", "空闲", null, "结束吗？",
+)

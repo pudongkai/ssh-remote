@@ -35,6 +35,11 @@ const DECODABLE_PROFILES: [u8; 3] = [66, 77, 100];
 /// unchanged text is coded again in every frame. At this value text already
 /// looks sharp and unchanged blocks are skipped.
 const MIN_QP: u32 = 18;
+/// Rate control buffer on slow links, in bytes per pixel. Small enough to keep
+/// single frames from growing far beyond the average, but with room for any
+/// frame: an encoder stops for good on one that exceeds the buffer, and even the
+/// coarsest keyframe of a noisy picture takes more than half of this.
+const BUFFER_BYTES_PER_PIXEL: f64 = 0.07;
 /// Keyframe interval for encoders that reject `ENCODER_GOP_FRAMES`.
 const FALLBACK_GOP_SECONDS: u32 = 10;
 
@@ -157,14 +162,16 @@ struct Stream {
     name: String,
     adapter: String,
     fps: u32,
-    /// Bitrate at which the encoder's default buffer is kept.
+    /// The encoder's default buffer is kept until the bitrate falls below this.
     max_bitrate: u32,
     /// Bitrate in effect.
     bitrate: u32,
     /// Whether the rate control also takes a peak bitrate.
     variable_bitrate: bool,
-    /// The rate control buffer no longer has the encoder's default size.
-    buffer_resized: bool,
+    /// Size of the rate control buffer on slow links.
+    buffer_bytes: u32,
+    /// The buffer has that size instead of the encoder's default.
+    buffer_limited: bool,
     input_id: u32,
     output_id: u32,
     streaming: bool,
@@ -197,7 +204,8 @@ impl Stream {
             max_bitrate: settings.max_bitrate,
             bitrate: settings.bitrate,
             variable_bitrate: false,
-            buffer_resized: false,
+            buffer_bytes: (f64::from(settings.width) * f64::from(settings.height) * BUFFER_BYTES_PER_PIXEL) as u32,
+            buffer_limited: false,
             input_id,
             output_id,
             streaming: false,
@@ -284,18 +292,21 @@ impl Stream {
         Ok(())
     }
 
-    /// Below the preset's bitrate, limits the rate control buffer to a quarter
-    /// of a second, so single frames cannot grow far beyond the average. Once
-    /// resized, the buffer follows every change.
+    /// Limits the rate control buffer once the bitrate is below the preset's.
+    /// It then stays the same whatever the bitrate: each change of its size
+    /// costs a keyframe, and a frame that no longer fits stops the encoder.
     fn limit_buffer(&mut self) {
-        if self.bitrate >= self.max_bitrate && !self.buffer_resized {
+        if self.buffer_limited || self.bitrate >= self.max_bitrate {
             return;
         }
+        let bytes = self.buffer_bytes;
         // In bytes for H.264.
-        let bytes = (self.bitrate / 8 / 4).max(1);
         match self.set(&CODECAPI_AVEncCommonBufferSize, &bytes.into()) {
-            Ok(()) => self.buffer_resized = true,
-            Err(e) => tracing::debug!(encoder = %self.name, bytes, error = format!("{e:#}"), "rate control buffer not resized"),
+            Ok(()) => {
+                self.buffer_limited = true;
+                tracing::debug!(encoder = %self.name, bytes, "rate control buffer limited");
+            }
+            Err(e) => tracing::debug!(encoder = %self.name, bytes, error = format!("{e:#}"), "rate control buffer not limited"),
         }
     }
 
@@ -565,6 +576,8 @@ fn stream_ids(transform: &IMFTransform) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use openh264::decoder::{DecodedYUV, Decoder};
     use openh264::formats::YUVSource;
     use windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET;
@@ -572,9 +585,9 @@ mod tests {
     use super::*;
     use crate::video::scale::Blur;
     use crate::video::test_support::{
-        luma_psnr, scroll_with_bitrate_changes, sharpen_still_picture, text_page, text_page_luma, BitratePhase,
+        luma_psnr, noise_luma, scroll_with_bitrate_changes, sharpen_still_picture, text_page, text_page_luma, BitratePhase,
     };
-    use crate::video::{bitrate_for_frame_bytes, has_b_slice, target_bitrate};
+    use crate::video::{bitrate_for_frame_bytes, has_b_slice, prefer_hardware_factory, target_bitrate, HardwareFactory, HardwareGate};
     use crate::windows::convert::Rotation;
     use crate::windows::gpu::test_support::{bgra_texture, device_or_skip};
     use crate::windows::gpu::Converter;
@@ -833,7 +846,7 @@ mod tests {
         let mut pictures = Pictures::new(&device, PAGE);
         let phases = scroll_with_bitrate_changes(&mut encoder, settings, |scroll| pictures.text(scroll));
         let stream = encoder.stream().unwrap();
-        println!("{}: variable bitrate {}, buffer resized {}", stream.name, stream.variable_bitrate, stream.buffer_resized);
+        println!("{}: variable bitrate {}, buffer limited {}", stream.name, stream.variable_bitrate, stream.buffer_limited);
         let [low, high] = phases.each_ref().map(|phase: &BitratePhase| phase.average_frame_bytes as f64);
         for (name, phase) in ["an eighth", "back to full"].iter().zip(&phases) {
             println!("{name}: {phase}");
@@ -841,6 +854,123 @@ mod tests {
         println!("frames after the return are {:.2} times as large as at an eighth", high / low);
         assert!(phases[0].ratio_to_target() <= 1.3, "bitrate did not drop");
         assert!(high >= 2.0 * low, "bitrate did not return");
+    }
+
+    /// Pictures of every cost that fit in the pool: a few scrolled pages, the
+    /// same number of other pages, and noise.
+    fn varied_pictures(pictures: &mut Pictures) -> [Vec<RawFrame>; 3] {
+        let scrolled = (0..3).map(|i| pictures.text(i * 80)).collect();
+        let others = (0..3).map(|i| pictures.text(50_000 + i * 80)).collect();
+        let noise = pictures.gray(&noise_luma(pictures.size.0, pictures.size.1, 1));
+        [scrolled, others, vec![noise]]
+    }
+
+    /// Changes the bitrate between `full` and a `divisor`th of it while the
+    /// picture changes too. Only the first drop may cost a keyframe nobody
+    /// asked for.
+    fn change_bitrates(encoder: &mut MfEncoder, full: u32, divisor: u32, [scrolled, others, noise]: &[Vec<RawFrame>; 3]) {
+        let low = full / divisor;
+        let buffer = encoder.stream().unwrap().buffer_bytes as usize;
+        let mut encode = |what: &str, bitrate: u32, pages: &[RawFrame], force: bool| {
+            encoder.set_bitrate(bitrate).unwrap();
+            let (mut largest, mut keyframes) = (0, 0);
+            for i in 0..12 {
+                let encoded = encoder.encode(&pages[i % pages.len()], force && i == 0);
+                let encoded = encoded.unwrap_or_else(|e| panic!("{what} at 1/{divisor}, frame {i}: {e:#}"));
+                let encoded = encoded.unwrap_or_else(|| panic!("{what} at 1/{divisor}, frame {i}: no output"));
+                largest = largest.max(encoded.data.len());
+                keyframes += u32::from(encoded.keyframe);
+            }
+            println!("1/{divisor} {what}: {keyframes} keyframes, largest frame {largest} bytes, buffer {buffer}");
+            assert!(what == "start" || largest <= buffer, "{what} at 1/{divisor}: frame exceeds the buffer");
+            keyframes
+        };
+        encode("start", full, scrolled, false);
+        encode("first drop", low, scrolled, false);
+        for round in 0..2 {
+            let unasked = encode("new page", low, others, false)
+                + encode("small raise", low / 4 * 5, scrolled, false)
+                + encode("raise", full, scrolled, false)
+                + encode("new page after the raise", full, others, false)
+                + encode("drop", low, scrolled, false);
+            assert_eq!(unasked, 0, "1/{divisor}, round {round}: keyframes nobody asked for");
+            encode("noise", low, noise, true);
+            encode("raised noise", full, noise, true);
+            encode("keyframe", low, scrolled, true);
+        }
+    }
+
+    /// The encoder keeps going whatever the bitrate and the picture change to,
+    /// at every size a slow link leads to.
+    #[test]
+    fn bitrate_changes_do_not_stop_the_encoder() {
+        let Some(device) = device_or_skip() else { return };
+        for (size, fps, bits_per_pixel) in
+            [(PAGE, 30, 0.15), ((1920, 1080), 30, 0.15), ((1280, 720), 30, 0.15), ((1280, 720), 30, 0.1), (PAGE, 60, 0.2)]
+        {
+            let pictures = varied_pictures(&mut Pictures::new(&device, size));
+            let bitrate = target_bitrate(size.0, size.1, fps, bits_per_pixel);
+            let settings = EncoderSettings { bitrate, max_bitrate: bitrate, ..settings(size, fps) };
+            for divisor in [2, 8, 32] {
+                let Some(mut encoder) = encoder_or_skip(&device, settings) else { return };
+                println!("{size:?} at {fps} fps, {bits_per_pixel} bits per pixel");
+                change_bitrates(&mut encoder, bitrate, divisor, &pictures);
+            }
+        }
+    }
+
+    /// An encoder that stops because its third frame does not fit in the buffer.
+    struct Starved(MfEncoder, u32);
+
+    impl VideoEncoder for Starved {
+        fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
+            self.1 += 1;
+            if self.1 == 3 {
+                let stream = self.0.stream.as_mut().context("no stream")?;
+                stream.buffer_bytes = 16_000;
+                stream.change_bitrate(500_000)?;
+            }
+            self.0.encode(frame, force_keyframe)
+        }
+
+        fn set_bitrate(&mut self, bps: u32) -> Result<()> {
+            self.0.set_bitrate(bps)
+        }
+
+        fn paces_minor_changes(&self) -> bool {
+            self.0.paces_minor_changes()
+        }
+    }
+
+    /// An encoder that stopped is released, and a new one on the same device
+    /// continues the stream with the frame the old one failed on.
+    #[test]
+    fn a_stopped_encoder_is_replaced() {
+        let Some(device) = device_or_skip() else { return };
+        let settings = settings(PAGE, 30);
+        if encoder_or_skip(&device, settings).is_none() {
+            return;
+        }
+        let created = Arc::new(AtomicU32::new(0));
+        let count = created.clone();
+        let create: HardwareFactory = Arc::new(move |frame, settings| {
+            let encoder = MfEncoder::new(texture_of(frame.gpu.as_ref().unwrap())?.device(), settings)?;
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            let encoder: Box<dyn VideoEncoder> = if first { Box::new(Starved(encoder, 0)) } else { Box::new(encoder) };
+            Ok(HardwareEncoder { encoder, name: "test".into(), adapter: "test".into() })
+        });
+        let mut encoder = prefer_hardware_factory(HardwareGate::default(), create)(settings).unwrap();
+        let mut pictures = Pictures::new(&device, PAGE);
+        let mut decoder = Decoder::new().unwrap();
+        for i in 0..6 {
+            let frame = pictures.text(i * 80);
+            let encoded = encoder.encode(&frame, false).unwrap().unwrap();
+            assert_eq!(encoded.keyframe, i == 0 || i == 2, "frame {i}");
+            let psnr = luma_psnr(&decoder.decode(&encoded.data).unwrap().unwrap(), &frame);
+            assert!(psnr > 28.0, "frame {i}: luma PSNR {psnr:.1} dB");
+            assert!(!encoder.paces_minor_changes(), "frame {i}: on openh264");
+        }
+        assert_eq!(created.load(Ordering::SeqCst), 2, "the first one did not stop");
     }
 
     /// A still picture gets sharp when it is encoded again and again after the

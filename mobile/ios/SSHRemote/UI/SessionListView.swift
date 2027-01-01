@@ -31,10 +31,10 @@ struct SessionListView: View {
             Text(session.kind == .claude ? "会话里正在运行的程序会停止。对话留在“Claude 历史会话”里，之后可以恢复。" : "终端里正在运行的程序会停止。")
         }
         .alert("恢复这个会话？", isPresented: $resuming.isPresent(), presenting: resuming) { item in
-            Button("恢复") { controller.create(.claude, item.cwd, resume: item.claudeSessionId) }
+            Button("恢复") { controller.resume(item) }
             Button("取消", role: .cancel) {}
         } message: { item in
-            Text("\(item.title.prefix(100))\n\n如果这个会话还在别的终端里运行，请先在那边关掉，否则两边会同时写同一份记录。")
+            Text("\(item.title.prefix(100))\n\n恢复后接着原来的对话。正在别的终端里运行的会话列在“其他位置运行中”，请到那里继续；没有列出、但你知道它还在运行的，请先在那边关掉，否则两边会同时写同一份记录。")
         }
     }
 
@@ -44,6 +44,13 @@ struct SessionListView: View {
         Section("运行中") {
             if running.isEmpty { Text("还没有会话").foregroundStyle(.secondary) }
             ForEach(running, id: \.id, content: row)
+        }
+        if !controller.external.isEmpty {
+            Section("其他位置运行中") {
+                ForEach(controller.external, id: \.session.process) { info in
+                    Button { controller.watch(info) } label: { ExternalRow(info: info, home: controller.home) }.buttonStyle(.plain)
+                }
+            }
         }
         if !finished.isEmpty {
             Section("已结束") { ForEach(finished, id: \.id, content: row) }
@@ -61,10 +68,14 @@ struct SessionListView: View {
             if controller.history.isEmpty { Text("最近 30 天没有记录").foregroundStyle(.secondary) }
             ForEach(controller.history, id: \.claudeSessionId) { item in
                 Button {
-                    if let active = item.activeSession { controller.openSession(active) } else { resuming = item }
+                    if let active = controller.sessionOf(item) { controller.openSession(active) } else { resuming = item }
                 } label: {
-                    let age = age(Int64(Date.now.timeIntervalSince1970) - Int64(clamping: item.updatedAt))
-                    TitleAndDetail(title: item.title, detail: "\(age) · \(shorten(item.cwd, controller.home))")
+                    HStack(spacing: 10) {
+                        let running = controller.sessionOf(item) != nil
+                        if running { Circle().fill(Color.running).frame(width: 8, height: 8) }
+                        let now = Int64(Date.now.timeIntervalSince1970)
+                        TitleAndDetail(title: item.title, detail: historyDetail(item, now: now, running: running, controller.home))
+                    }
                 }
                 .buttonStyle(.plain)
                 .disabled(!controller.connected)
@@ -99,6 +110,21 @@ private struct SessionRow: View {
             .buttonStyle(.borderless)
             .disabled(!controller.connected)
             .accessibilityLabel(session.running ? "结束并关闭会话" : "从列表中移除")
+        }
+    }
+}
+
+private struct ExternalRow: View {
+    let info: ExternalInfo
+    let home: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle().fill(Color.running).frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 2) {
+                TitleAndDetail(title: info.session.title, detail: externalDetail(info, home))
+                if let shared = info.shared { Text(shared).font(.footnote).foregroundStyle(.red) }
+            }
         }
     }
 }

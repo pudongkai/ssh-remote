@@ -66,6 +66,15 @@ SSH Remote：只走 SSH 的 macOS 远程桌面
      先在终端执行一次 ssh user@host，确认 host key。
   3. 命令行用法：/Applications/SSHRemote.app/Contents/MacOS/sshr user@host
 
+终端会话（不开远程桌面，直接看和操作被控端上的 Claude Code 会话）：
+  1. 在主界面“最近连接”里点那台电脑的“终端”。命令行用 sshr term user@host。
+  2. “其他位置运行中”列出没有通过 sshr 打开的 Claude 会话，例如离开前在系统“终端”里开的。
+     点开可以看进度：只读，不是原终端画面，回复写完一段才会出现。
+  3. 想接着操作就点“继续会话”：会先请你确认，然后结束原来的 claude（正在做的事会中断），
+     在这里打开同一段对话。由 T3 Code 等程序启动的只能看，页面上会写明原因。
+  4. 看不到“其他位置运行中”时，可能是没有这样的会话，也可能是被控端还是旧版：
+     被控端也要装新版，并重新点一次“启用被控”（会结束正在运行的终端会话，Claude 对话可以恢复）。
+
 如果 dmg 是用浏览器下载的，打开前先在终端去掉隔离属性：
   xattr -d com.apple.quarantine sshr-*.dmg
 

@@ -2,6 +2,9 @@
 //! a real session service in a temporary home directory.
 #![cfg(target_os = "macos")]
 
+#[path = "common/elsewhere.rs"]
+mod elsewhere;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::num::NonZeroU16;
@@ -14,6 +17,9 @@ use std::time::{Duration, Instant};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use sshr_proto::local_ipc::{Endpoint, LocalStream};
 use sshr_proto::test_support::{poll_until, KillOnDrop};
+
+use elsewhere::fake_claude::{FakeClaude, OnTerm};
+use elsewhere::{install_claude, Conversation};
 
 const BIN: &str = env!("CARGO_BIN_EXE_sshr");
 const WAIT: Duration = Duration::from_secs(20);
@@ -288,6 +294,157 @@ fn old_host_is_reported_without_retrying() {
     term.wait_text("被控端版本过低，请升级到 0.4.0 以上");
     assert_ne!(term.exit_code(), 0);
     assert_eq!(fs::read_to_string(count).unwrap(), "x\n");
+}
+
+const CLAUDE_ID: &str = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
+
+#[test]
+fn watches_and_continues_a_session_elsewhere() {
+    let host = Host::start();
+    install_claude(host.home.path());
+    let demo = host.path("demo");
+    fs::create_dir(&demo).unwrap();
+    let talk = Conversation::start(host.home.path(), CLAUDE_ID, &demo, "fix the login");
+    let mut claude = FakeClaude::start(host.home.path(), CLAUDE_ID, &demo, OnTerm::Exit);
+    let mut term = host.term(&[]);
+    term.wait_text("x1) fix the login  终端 · 空闲");
+    term.wait_text("请选择");
+    assert!(!term.text().contains("h1)"), "listed twice:\n{}", term.text());
+    claude.register("status", "busy");
+    term.wait_text("其他位置的会话：fix the login 忙");
+
+    term.type_keys("x1\n");
+    term.wait_text("只读进度");
+    term.wait_text("[用户] fix the login");
+    talk.answer("looking into it");
+    term.wait_text("[Claude] looking into it");
+    let first = host.ssh_pid();
+    signal(first, libc::SIGKILL);
+    term.wait_text("重新读取了最近的内容");
+    talk.use_tool("Bash", serde_json::json!({"command": "ls src"}));
+    term.wait_text("[工具] Bash: ls src");
+    talk.answer("found it");
+    term.wait_text("[Claude] found it");
+
+    term.type_keys("c\n");
+    term.wait_text("它正在忙");
+    claude.register("status", "idle");
+    term.wait_text("它现在已空闲，可以继续。");
+    claude.register("status", "busy");
+    poll_until(WAIT, || term.text().matches("它正在忙").count() == 2).expect("warns again");
+    term.type_keys("\n");
+    term.wait_text("没有继续");
+    assert!(claude.is_running());
+    term.type_keys("c\n");
+    poll_until(WAIT, || term.text().matches("输入 y").count() == 4).expect("asks again");
+    term.type_keys("y\n");
+    term.wait_text(&format!("args=[--resume {CLAUDE_ID}]"));
+    assert!(!claude.is_running());
+    term.type_keys("\x1d");
+    term.wait_text("1) [Claude]");
+    term.wait_text("请选择");
+    term.wait_text("h1) fix the login");
+    term.wait_text("(运行中，输入编号直接进入)");
+    assert!(!term.text().contains("其他位置运行中（"), "{}", term.text());
+}
+
+#[test]
+fn a_session_with_two_processes_is_only_watched() {
+    let host = Host::start();
+    let _talk = Conversation::start(host.home.path(), CLAUDE_ID, host.home.path(), "question");
+    let mut claudes = [(); 2].map(|()| FakeClaude::start(host.home.path(), CLAUDE_ID, host.home.path(), OnTerm::Exit));
+    let mut term = host.term(&[]);
+    term.wait_text("x2) question  终端 · 空闲 · 同一会话有 2 个进程");
+    term.type_keys("x2\n");
+    term.wait_text("[用户] question");
+    term.type_keys("c\n");
+    term.wait_text("不能在这里继续");
+    assert!(claudes.iter_mut().all(FakeClaude::is_running));
+    term.type_keys("\n");
+    term.wait_text("请选择");
+}
+
+#[test]
+fn a_process_that_does_not_exit_is_not_replaced() {
+    let host = Host::start();
+    install_claude(host.home.path());
+    let _talk = Conversation::start(host.home.path(), CLAUDE_ID, host.home.path(), "question");
+    let mut claude = FakeClaude::start(host.home.path(), CLAUDE_ID, host.home.path(), OnTerm::Ignore);
+    let mut term = host.term(&[]);
+    term.wait_text("x1) question");
+    term.wait_text("请选择");
+    term.type_keys("x1\n");
+    term.wait_text("[用户] question");
+    term.type_keys("c\n");
+    term.wait_text("输入 y");
+    term.type_keys("y\n");
+    term.wait_text("原来的 claude 还没有退出，没有继续");
+    term.wait_text("请选择");
+    assert!(claude.is_running());
+}
+
+#[test]
+fn a_session_continued_while_disconnected_is_opened_afterwards() {
+    let host = Host::start();
+    install_claude(host.home.path());
+    let _talk = Conversation::start(host.home.path(), CLAUDE_ID, host.home.path(), "question");
+    let mut claude = FakeClaude::start(host.home.path(), CLAUDE_ID, host.home.path(), OnTerm::ExitLater);
+    let mut term = host.term(&[]);
+    term.wait_text("x1) question");
+    term.wait_text("请选择");
+    term.type_keys("x1\n");
+    term.wait_text("[用户] question");
+    term.type_keys("c\n");
+    term.wait_text("输入 y");
+    term.type_keys("y\n");
+    claude.wait_asked();
+    host.fake_ssh("exit 255");
+    signal(host.ssh_pid(), libc::SIGKILL);
+    poll_until(WAIT, || !claude.is_running()).expect("exits");
+    let saved = || fs::read_to_string(host.path("s/sessions.json")).unwrap_or_default();
+    poll_until(WAIT, || saved().contains(CLAUDE_ID)).expect("goes on without the client");
+    host.fake_ssh(&host.bridge_script());
+    term.wait_text(&format!("args=[--resume {CLAUDE_ID}]"));
+}
+
+/// Loses the connection for a moment while the process elsewhere is being
+/// ended.
+fn reconnect_while_continuing(on_term: OnTerm) -> (Host, FakeClaude, Terminal) {
+    let host = Host::start();
+    install_claude(host.home.path());
+    let _talk = Conversation::start(host.home.path(), CLAUDE_ID, host.home.path(), "question");
+    let claude = FakeClaude::start(host.home.path(), CLAUDE_ID, host.home.path(), on_term);
+    let mut term = host.term(&[]);
+    term.wait_text("x1) question");
+    term.wait_text("请选择");
+    term.type_keys("x1\n");
+    term.wait_text("[用户] question");
+    term.type_keys("c\n");
+    term.wait_text("输入 y");
+    term.type_keys("y\n");
+    claude.wait_asked();
+    signal(host.ssh_pid(), libc::SIGKILL);
+    term.wait_text("还不知道继续的结果");
+    (host, claude, term)
+}
+
+#[test]
+fn a_session_continued_soon_after_a_reconnect_is_opened() {
+    let (_host, claude, term) = reconnect_while_continuing(OnTerm::ExitWhenTold);
+    assert!(!term.text().contains("没有收到"), "{}", term.text());
+    claude.let_exit();
+    term.wait_text(&format!("args=[--resume {CLAUDE_ID}]"));
+}
+
+/// Waits as long as users do.
+#[test]
+fn a_session_that_never_appears_after_a_reconnect_is_reported() {
+    let (_host, mut claude, term) = reconnect_while_continuing(OnTerm::ExitWhenTold);
+    let start = Instant::now();
+    poll_until(WAIT * 2, || term.text().contains("没有收到继续的结果")).expect("gives up");
+    assert!(start.elapsed() > Duration::from_secs(25), "{:?}", start.elapsed());
+    term.wait_text("请选择");
+    assert!(claude.is_running());
 }
 
 /// Starting the process can take long on a busy computer, so the time counts

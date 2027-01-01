@@ -2,6 +2,7 @@
 //! notices a dead connection, and reconnects until told to stop. After a
 //! reconnect the sessions that were being watched are attached again.
 
+use std::collections::BTreeSet;
 use std::io::{self, BufWriter, Read, Write};
 use std::process::{ChildStdin, ChildStdout};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
-use sshr_proto::term::client::{accept_hello, Ended, Subscriptions};
+use sshr_proto::term::client::{accept_hello, supports_external, Ended, Subscriptions};
 use sshr_proto::term::reconnect::{Failure, Retry};
 use sshr_proto::term::{SessionInfo, TermHello, TermHelloAck, TERM_PING_INTERVAL};
 use sshr_proto::{write_frame, FrameReader, ProtoError, TermMessage, IDLE_TIMEOUT};
@@ -54,7 +55,11 @@ pub type TermSink = Box<dyn Fn(TermEvent) + Send>;
 struct Shared {
     /// Present while connected.
     outgoing: Option<Sender<TermMessage>>,
+    /// The connected host takes requests about sessions that run elsewhere.
+    external: bool,
     subscriptions: Subscriptions,
+    /// Sessions the client attached itself over the current connection.
+    attached: BTreeSet<u64>,
     process: Option<RemoteProcess>,
     stopped: bool,
 }
@@ -75,12 +80,20 @@ impl TermClient {
         TermClient { shared, _stop: stop_tx }
     }
 
-    /// Sends `msg` if connected and returns whether it was. An `Attach` is
-    /// remembered either way and takes effect with the next connection.
+    /// Sends `msg` if connected and returns whether it was. An `Attach` or
+    /// `OpenProgress` is remembered either way and takes effect with the next
+    /// connection. Requests that the host does not know are not sent, because
+    /// it would close the connection.
     pub fn send(&self, msg: TermMessage) -> bool {
         let mut shared = lock(&self.shared);
         shared.subscriptions.on_request(&msg);
-        shared.outgoing.as_ref().is_some_and(|outgoing| outgoing.send(msg).is_ok())
+        if needs_external(&msg) && !shared.external {
+            return false;
+        }
+        let attached = if let TermMessage::Attach { id, .. } = &msg { Some(*id) } else { None };
+        let sent = shared.outgoing.as_ref().is_some_and(|outgoing| outgoing.send(msg).is_ok());
+        shared.attached.extend(attached.filter(|_| sent));
+        sent
     }
 }
 
@@ -93,6 +106,12 @@ impl Drop for TermClient {
             process.kill();
         }
     }
+}
+
+/// Whether only hosts with `supports_external` take this request.
+fn needs_external(msg: &TermMessage) -> bool {
+    use TermMessage::*;
+    matches!(msg, WatchExternal | OpenProgress { .. } | CloseProgress | TakeOver { .. })
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -221,7 +240,7 @@ impl Supervisor {
                 let ack = accept_hello(msg)?;
                 tracing::info!(host_version = ack.host_version, "session service connected");
                 *phase = Phase::Listing;
-                lock(&self.shared).outgoing = Some(outgoing.clone());
+                self.accept_requests(&ack.host_version, outgoing);
                 self.report(ConnState::Connected(ack));
                 let _ = outgoing.send(TermMessage::ListSessions);
                 return Ok(());
@@ -237,10 +256,27 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Attaches the watched sessions the host still has a screen for.
+    /// Lets the client send requests, and asks the host for what this
+    /// connection follows besides sessions.
+    fn accept_requests(&self, host_version: &str, outgoing: &Sender<TermMessage>) {
+        let mut shared = lock(&self.shared);
+        shared.external = supports_external(host_version);
+        shared.attached.clear();
+        shared.subscriptions.on_request(&TermMessage::WatchExternal);
+        for msg in shared.subscriptions.rewatch(host_version) {
+            let _ = outgoing.send(msg);
+        }
+        shared.outgoing = Some(outgoing.clone());
+    }
+
+    /// Attaches the watched sessions the host still has a screen for, except
+    /// those the client did not wait for the list with.
     fn reattach(&self, list: &[SessionInfo], outgoing: &Sender<TermMessage>) {
-        for attach in lock(&self.shared).subscriptions.reattach(list) {
-            let _ = outgoing.send(attach);
+        let mut shared = lock(&self.shared);
+        for attach in shared.subscriptions.reattach(list) {
+            if !matches!(&attach, TermMessage::Attach { id, .. } if shared.attached.contains(id)) {
+                let _ = outgoing.send(attach);
+            }
         }
     }
 }
@@ -359,6 +395,125 @@ mod tests {
         for (code, stderr, failure) in cases {
             assert_eq!(explain_exit(code, &lines(stderr)).failure, failure, "{stderr}");
         }
+    }
+
+    /// A host that answers the handshake, and sends `list` when told to.
+    #[cfg(unix)]
+    struct QuietHost {
+        dir: tempfile::TempDir,
+        client: TermClient,
+        events: Receiver<TermEvent>,
+    }
+
+    #[cfg(unix)]
+    impl QuietHost {
+        fn connect(host_version: &str) -> QuietHost {
+            use crate::remote::TransportCommand;
+            use sshr_proto::term::ClientKind;
+            use sshr_proto::write_magic_for;
+
+            let dir = tempfile::tempdir().unwrap();
+            let ack = TermHelloAck { proto_version: 1, host_version: host_version.into(), home_dir: "/".into(), user: "me".into() };
+            let mut bytes = Vec::new();
+            write_magic_for::<TermMessage, _>(&mut bytes).unwrap();
+            write_frame(&mut bytes, &TermMessage::HelloAck(ack)).unwrap();
+            std::fs::write(dir.path().join("stream"), bytes).unwrap();
+            // The third descriptor keeps its side of the connection open.
+            let script = format!(
+                "cd '{}'; cat stream; (for i in $(seq 100); do [ -e list ] && exec cat list; sleep 0.05; done) & exec 3>&1 cat > sent",
+                dir.path().display()
+            );
+            let command = TransportCommand::new("sh", vec!["-c".into(), script]);
+            let (tx, events) = unbounded();
+            let connect: Connect = Box::new(move || RemoteProcess::spawn_quiet(&command, &[]));
+            let client = TermClient::start(connect, TermHello::new("test", ClientKind::Cli), Box::new(move |e| drop(tx.send(e))));
+            let host = QuietHost { dir, client, events };
+            host.wait(|event| matches!(event, TermEvent::State(ConnState::Connected(_))));
+            // Sent right after the connection was reported.
+            host.sent_until(TermMessage::ListSessions);
+            host
+        }
+
+        fn wait(&self, wanted: impl Fn(&TermEvent) -> bool) {
+            while !wanted(&self.events.recv_timeout(Duration::from_secs(5)).unwrap()) {}
+        }
+
+        fn send_list(&self, sessions: Vec<SessionInfo>) {
+            let (new, list) = (self.dir.path().join("new"), self.dir.path().join("list"));
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &TermMessage::Sessions(sessions)).unwrap();
+            std::fs::write(&new, bytes).unwrap();
+            std::fs::rename(new, list).unwrap();
+            self.wait(|event| matches!(event, TermEvent::Message(TermMessage::Sessions(_))));
+        }
+
+        /// Everything the client sent after `Hello`, ending with `ListHistory`.
+        fn requests(&self) -> Vec<TermMessage> {
+            self.client.send(TermMessage::ListHistory);
+            self.sent_until(TermMessage::ListHistory).split_off(1)
+        }
+
+        /// Waits until `last` was sent; returns everything up to then.
+        fn sent_until(&self, last: TermMessage) -> Vec<TermMessage> {
+            let sent = self.dir.path().join("sent");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut reader = std::fs::File::open(&sent).ok().map(FrameReader::<_, TermMessage>::for_messages);
+                let messages: Vec<_> = std::iter::from_fn(|| reader.as_mut()?.read_message().ok()?).collect();
+                if messages.last() == Some(&last) {
+                    return messages;
+                }
+                assert!(Instant::now() < deadline, "only {messages:?} was sent");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn requests_about_sessions_elsewhere_go_only_to_hosts_that_know_them() {
+        use sshr_proto::term::ExternalProcess;
+
+        let requests_to = |host_version: &str| {
+            let host = QuietHost::connect(host_version);
+            let process = ExternalProcess { pid: 1, started_at: 2 };
+            host.client.send(TermMessage::OpenProgress { process });
+            host.client.send(TermMessage::TakeOver { claude_session_id: "a".into(), process, cols: 80, rows: 24 });
+            host.client.send(TermMessage::CloseProgress);
+            host.requests()
+        };
+        assert_eq!(requests_to("0.4.1"), [TermMessage::ListSessions, TermMessage::ListHistory]);
+        let sent = requests_to(&TermHelloAck::tagged_version("0.4.1"));
+        assert_eq!(sent[..2], [TermMessage::WatchExternal, TermMessage::ListSessions]);
+        assert!(matches!(sent[2..], [
+            TermMessage::OpenProgress { .. },
+            TermMessage::TakeOver { .. },
+            TermMessage::CloseProgress,
+            TermMessage::ListHistory
+        ]), "{sent:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_attached_before_the_list_arrives_is_attached_once() {
+        use sshr_proto::term::{SessionKind, SessionState};
+
+        let host = QuietHost::connect("x");
+        let attach = TermMessage::Attach { id: 1, cols: 80, rows: 24 };
+        host.client.send(attach.clone());
+        host.send_list(vec![SessionInfo {
+            id: 1,
+            kind: SessionKind::Shell,
+            cwd: "/".into(),
+            claude_session_id: None,
+            title: String::new(),
+            created_at: 0,
+            last_active_at: 0,
+            state: SessionState::Running,
+            cols: 80,
+            rows: 24,
+        }]);
+        assert_eq!(host.requests(), [TermMessage::ListSessions, attach, TermMessage::ListHistory]);
     }
 
     /// A host that answers the handshake and then goes quiet, like a network

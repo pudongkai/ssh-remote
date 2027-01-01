@@ -12,6 +12,7 @@ use sshr_proto::{write_magic_for, FrameReader, ProtoError, TermMessage, TERM_PRO
 
 use super::daemon::{Daemon, NewSession};
 use super::outbox::Outbox;
+use super::takeover::{self, TakeOver};
 use super::{now_secs, Refusal};
 
 /// Clients ping every few seconds. One that stays silent this long is gone,
@@ -114,7 +115,7 @@ fn handshake(connection: &Connection, first: TermMessage, daemon: &Daemon) -> bo
     }
     connection.outbox.push(TermMessage::HelloAck(TermHelloAck {
         proto_version: TERM_PROTO_VERSION,
-        host_version: env!("CARGO_PKG_VERSION").into(),
+        host_version: TermHelloAck::tagged_version(env!("CARGO_PKG_VERSION")),
         home_dir: daemon.home().to_string_lossy().into_owned(),
         user: std::env::var("USER").unwrap_or_default(),
     }));
@@ -172,6 +173,22 @@ fn handle(connection: &Connection, msg: TermMessage, daemon: &Arc<Daemon>) -> Re
         TermMessage::Close { id } => {
             tracing::info!(connection = connection.id, id, "close session");
             daemon.close(id)?;
+        }
+        TermMessage::WatchExternal => {
+            tracing::info!(connection = connection.id, "watch sessions elsewhere");
+            daemon.watch().watch_list(daemon, connection.id, outbox)?;
+        }
+        TermMessage::OpenProgress { process } => {
+            tracing::info!(connection = connection.id, ?process, "open progress");
+            daemon.watch().open_progress(daemon, connection.id, outbox, process)?;
+        }
+        TermMessage::CloseProgress => {
+            tracing::info!(connection = connection.id, "close progress");
+            daemon.watch().close_progress(connection.id);
+        }
+        TermMessage::TakeOver { claude_session_id, process, cols, rows } => {
+            tracing::info!(connection = connection.id, claude_session_id, ?process, cols, rows, "take session over");
+            takeover::start(daemon, TakeOver { claude_session_id, process, cols, rows }, connection.id, outbox);
         }
         TermMessage::Ping { seq } => outbox.push(TermMessage::Pong { seq }),
         other => {

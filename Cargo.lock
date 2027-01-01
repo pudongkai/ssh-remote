@@ -3944,6 +3944,7 @@ dependencies = [
  "pollster",
  "portable-pty",
  "security-framework",
+ "serde_json",
  "sshr-clipboard",
  "sshr-host",
  "sshr-proto",

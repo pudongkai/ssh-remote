@@ -4,7 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Rect, RichText, ScrollArea, Sense, Ui};
-use sshr_proto::term::{HistoryItem, SessionInfo, SessionKind, SessionState};
+use sshr_proto::term::client::session_of;
+use sshr_proto::term::{ExternalProcess, ExternalSession, ExternalStatus, HistoryItem, SessionInfo, SessionKind, SessionState};
 
 use crate::theme::{palette, title_font};
 use crate::widgets::{primary_button, secondary_button};
@@ -15,6 +16,8 @@ const ROW_HEIGHT: f32 = 46.0;
 pub enum ListAction {
     Open(u64),
     Close(u64),
+    /// Show the progress of a session that runs elsewhere.
+    Watch(ExternalProcess),
     /// Continue a past Claude conversation.
     Resume(HistoryItem),
     NewClaude,
@@ -24,9 +27,12 @@ pub enum ListAction {
 
 pub struct SessionList<'a> {
     pub sessions: &'a [SessionInfo],
+    /// Claude sessions that run elsewhere on the host.
+    pub external: &'a [ExternalSession],
     pub history: &'a [HistoryItem],
     pub home: &'a str,
     pub shown: Option<u64>,
+    pub watched: Option<ExternalProcess>,
     /// Without a connection nothing can be opened.
     pub connected: bool,
 }
@@ -47,23 +53,27 @@ impl SessionList<'_> {
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let (running, finished): (Vec<_>, Vec<_>) = self.sessions.iter().rev().partition(|s| s.state == SessionState::Running);
-            for (title, sessions) in [("运行中", running), ("已结束", finished)] {
-                if sessions.is_empty() && title != "运行中" {
-                    continue;
-                }
-                ui.add_space(10.0);
-                group_title(ui, title);
-                if sessions.is_empty() {
-                    ui.label(RichText::new("还没有会话").size(12.0).color(palette(ui).muted));
-                }
-                for session in sessions {
-                    action = self.session_row(ui, session).or(action.take());
-                }
+            action = self.session_rows(ui, "运行中", &running).or(action.take());
+            if running.is_empty() {
+                small_text(ui, "还没有会话");
+            }
+            if !self.external.is_empty() {
+                action = self.external_rows(ui).or(action.take());
+            }
+            if !finished.is_empty() {
+                action = self.session_rows(ui, "已结束", &finished).or(action.take());
             }
             action = self.history_rows(ui).or(action.take());
             ui.add_space(12.0);
         });
         action
+    }
+
+    fn session_rows(&self, ui: &mut Ui, title: &str, sessions: &[&SessionInfo]) -> Option<ListAction> {
+        ui.add_space(10.0);
+        group_title(ui, title);
+        // Every row has to be drawn, also after the clicked one.
+        sessions.iter().fold(None, |action, session| self.session_row(ui, session).or(action))
     }
 
     fn session_row(&self, ui: &mut Ui, session: &SessionInfo) -> Option<ListAction> {
@@ -83,6 +93,32 @@ impl SessionList<'_> {
         }
     }
 
+    fn external_rows(&self, ui: &mut Ui) -> Option<ListAction> {
+        let mut action = None;
+        ui.add_space(10.0);
+        group_title(ui, "其他位置运行中");
+        small_text(ui, "不是在 sshr 里打开的，点开看进度");
+        for session in self.external {
+            let p = palette(ui);
+            let row = Row {
+                title: &session.title,
+                detail: external_detail(session, self.external, self.home),
+                dot: Some(match session.status {
+                    ExternalStatus::Busy | ExternalStatus::Idle => p.green,
+                    ExternalStatus::Waiting => p.orange,
+                    ExternalStatus::Unknown => p.muted,
+                }),
+                selected: self.watched == Some(session.process),
+                enabled: self.connected,
+                close_hint: None,
+            };
+            if row.show(ui).is_some() {
+                action = Some(ListAction::Watch(session.process));
+            }
+        }
+        action
+    }
+
     fn history_rows(&self, ui: &mut Ui) -> Option<ListAction> {
         let mut action = None;
         ui.add_space(10.0);
@@ -93,14 +129,20 @@ impl SessionList<'_> {
             }
         });
         if self.history.is_empty() {
-            ui.label(RichText::new("最近 30 天没有记录").size(12.0).color(palette(ui).muted));
+            small_text(ui, if self.external.is_empty() { "最近 30 天没有记录" } else { "最近 30 天没有其他记录" });
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         for item in self.history {
+            let running = session_of(item, self.sessions).is_some();
+            let parts = [
+                running.then(|| "运行中".to_string()),
+                Some(age(now.saturating_sub(item.updated_at))),
+                Some(shorten(&item.cwd, self.home)),
+            ];
             let row = Row {
                 title: &item.title,
-                detail: format!("{} · {}", age(now.saturating_sub(item.updated_at)), shorten(&item.cwd, self.home)),
-                dot: None,
+                detail: parts.into_iter().flatten().collect::<Vec<_>>().join(" · "),
+                dot: running.then(|| palette(ui).green),
                 selected: false,
                 enabled: self.connected,
                 close_hint: None,
@@ -115,6 +157,22 @@ impl SessionList<'_> {
 
 fn group_title(ui: &mut Ui, title: &str) {
     ui.label(RichText::new(title).font(title_font(ui.ctx(), 12.0)).color(palette(ui).muted));
+}
+
+fn small_text(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.0).color(palette(ui).muted));
+}
+
+/// Where a session elsewhere runs, what it does and its directory. `all` is
+/// the complete list it is from.
+pub fn external_detail(session: &ExternalSession, all: &[ExternalSession], home: &str) -> String {
+    let parts = [
+        Some(session.source_label().to_string()),
+        session.status_label().map(String::from),
+        session.shared_label(all),
+        Some(shorten(&session.cwd, home)),
+    ];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
 enum RowClick {
@@ -184,7 +242,7 @@ pub fn shorten(path: &str, home: &str) -> String {
 }
 
 /// How long ago something happened.
-fn age(seconds: u64) -> String {
+pub fn age(seconds: u64) -> String {
     match seconds {
         0..60 => "刚刚".into(),
         60..3600 => format!("{} 分钟前", seconds / 60),

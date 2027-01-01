@@ -8,6 +8,7 @@ import androidx.compose.runtime.Composable
 import com.sshr.android.ui.HostEditScreen
 import com.sshr.android.ui.HostListScreen
 import com.sshr.android.ui.LicensesScreen
+import com.sshr.android.ui.ProgressScreen
 import com.sshr.android.ui.SessionListScreen
 import com.sshr.android.ui.SessionScreen
 import com.sshr.android.ui.SshrTheme
@@ -61,7 +62,12 @@ private fun Content(app: SshrApp) {
         Screen.Sessions -> {
             val controller = app.controller ?: return
             val open = controller.open
-            if (open == null) SessionListScreen(app, controller) else SessionScreen(app, controller, open)
+            val watched = controller.watched
+            when {
+                open != null -> SessionScreen(app, controller, open)
+                watched != null -> ProgressScreen(app, controller, watched)
+                else -> SessionListScreen(app, controller)
+            }
         }
     }
 }

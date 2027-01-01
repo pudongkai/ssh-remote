@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use sshr_proto::term::{ErrorCode, SessionInfo, SessionKind, SessionState, MAX_INPUT_LEN};
 
 use super::outbox::Outbox;
-use super::pty::{ClaudeStart, Pty, PtyOutput};
+use super::pty::{group_exists, ClaudeStart, Pty, PtyOutput};
 use super::screen::{clamp_size, TermScreen};
 use super::{lock, now_secs, printable, Refusal};
 
@@ -41,6 +41,8 @@ struct Inner {
     watchers: Vec<Watcher>,
     /// Taken off the list; it must not be started again.
     closed: bool,
+    /// Process groups that were told to end when the session was closed.
+    ending: Vec<libc::pid_t>,
 }
 
 pub struct Session {
@@ -51,7 +53,7 @@ pub struct Session {
 impl Session {
     /// A session without a program: loaded from disk, or about to be started.
     pub fn new(info: SessionInfo) -> Arc<Session> {
-        let inner = Inner { info, prompt: None, screen: None, pty: None, watchers: Vec::new(), closed: false };
+        let inner = Inner { info, prompt: None, screen: None, pty: None, watchers: Vec::new(), closed: false, ending: Vec::new() };
         Arc::new(Session { id: inner.info.id, inner: Mutex::new(inner) })
     }
 
@@ -61,7 +63,8 @@ impl Session {
 
     /// Starts the program on an empty screen. `resume` continues the Claude
     /// session instead of creating it. `notify` runs on the session's thread.
-    pub fn start(self: &Arc<Self>, resume: bool, notify: impl Fn(Event) + Send + 'static) -> Result<()> {
+    /// Returns the pid of the program's shell.
+    pub fn start(self: &Arc<Self>, resume: bool, notify: impl Fn(Event) + Send + 'static) -> Result<libc::pid_t> {
         let mut inner = lock(&self.inner);
         if inner.closed {
             bail!("会话已经关闭");
@@ -69,6 +72,7 @@ impl Session {
         let info = &inner.info;
         let claude = info.claude_session_id.as_deref().map(if resume { ClaudeStart::Resume } else { ClaudeStart::New });
         let (pty, output) = Pty::spawn(info.kind, Path::new(&info.cwd), claude, info.cols, info.rows)?;
+        let leader = pty.leader();
         inner.screen = Some(TermScreen::new(info.cols, info.rows));
         inner.pty = Some(pty);
         inner.info.state = SessionState::Running;
@@ -80,7 +84,7 @@ impl Session {
             .name(format!("term-{}", self.id))
             .spawn(move || session.follow(output, notify))
             .context("start session thread")?;
-        Ok(())
+        Ok(leader)
     }
 
     /// Feeds the program's output to the screen and the watchers until it ends.
@@ -209,8 +213,13 @@ impl Session {
         inner.watchers.iter().for_each(|w| w.outbox.forget(self.id));
         inner.watchers.clear();
         if let Some(pty) = inner.pty.take() {
-            pty.terminate();
+            inner.ending = pty.terminate();
         }
+    }
+
+    /// Whether programs of the closed session are still running.
+    pub fn is_ending(&self) -> bool {
+        lock(&self.inner).ending.iter().any(|&pgid| group_exists(pgid))
     }
 
     /// Id of a Claude session that has no title of its own yet.

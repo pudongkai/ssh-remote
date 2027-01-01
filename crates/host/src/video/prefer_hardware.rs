@@ -1,26 +1,44 @@
 //! Encoder that uses a hardware encoder when it can and openh264 otherwise,
-//! including when the hardware encoder fails halfway through a stream.
+//! including when the hardware encoder keeps failing halfway through a stream.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 use super::{EncodedFrame, EncoderFactory, EncoderSettings, OpenH264Encoder, RawFrame, VideoEncoder};
 
-/// Why hardware encoding first failed on this connection; empty while it has
-/// not. Clones share the record. It is never cleared: a new connection starts
-/// with a new gate.
+/// A hardware encoder that fails is replaced by a new one, unless the previous
+/// failure was less than this long ago.
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Failures of hardware encoding on this connection. Clones share the record.
+/// Once closed, a gate stays closed: a new connection starts with a new one.
 #[derive(Debug, Clone, Default)]
-pub struct HardwareGate(Arc<OnceLock<String>>);
+pub struct HardwareGate(Arc<Failures>);
+
+#[derive(Debug, Default)]
+struct Failures {
+    last: Mutex<Option<Instant>>,
+    /// Why the gate was closed; empty while it is open.
+    closed: OnceLock<String>,
+}
 
 impl HardwareGate {
+    /// Records a failure at `now`; false if the encoder had failed shortly before.
+    fn may_restart(&self, now: Instant) -> bool {
+        let mut last = self.0.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = last.replace(now);
+        previous.is_none_or(|t| now.saturating_duration_since(t) >= FAILURE_WINDOW)
+    }
+
     fn close(&self, reason: String) {
         // Only the first reason is kept.
-        let _ = self.0.set(reason);
+        let _ = self.0.closed.set(reason);
     }
 
     fn failure(&self) -> Option<&str> {
-        self.0.get().map(String::as_str)
+        self.0.closed.get().map(String::as_str)
     }
 }
 
@@ -35,8 +53,8 @@ pub struct HardwareEncoder {
 /// picture is in graphics memory.
 pub type HardwareFactory = Arc<dyn Fn(&RawFrame, EncoderSettings) -> Result<HardwareEncoder> + Send + Sync>;
 
-/// Factory for encoders that prefer the ones `create` makes. After a hardware
-/// failure recorded in `gate` they are all openh264.
+/// Factory for encoders that prefer the ones `create` makes. Once `gate` is
+/// closed they are all openh264.
 pub fn prefer_hardware_factory(gate: HardwareGate, create: HardwareFactory) -> EncoderFactory {
     Box::new(move |settings| {
         Ok(Box::new(PreferHardware { settings, gate: gate.clone(), create: create.clone(), active: Active::Undecided }))
@@ -68,15 +86,40 @@ impl PreferHardware {
         if frame.gpu.is_none() {
             return self.use_software("frames are converted on the CPU");
         }
-        match (self.create)(frame, self.settings) {
-            Ok(HardwareEncoder { encoder, name, adapter }) => {
-                let EncoderSettings { width, height, fps, bitrate, .. } = self.settings;
-                tracing::info!(encoder = %name, %adapter, width, height, fps, bitrate, "using hardware encoder");
-                self.active = Active::Hardware(encoder);
-                Ok(())
-            }
-            Err(e) => self.use_software(&format!("cannot create hardware encoder: {e:#}")),
+        self.start_hardware(frame).or_else(|e| self.use_software(&format!("cannot create hardware encoder: {e:#}")))
+    }
+
+    fn start_hardware(&mut self, frame: &RawFrame) -> Result<()> {
+        let HardwareEncoder { encoder, name, adapter } = (self.create)(frame, self.settings)?;
+        let EncoderSettings { width, height, fps, bitrate, .. } = self.settings;
+        tracing::info!(encoder = %name, %adapter, width, height, fps, bitrate, "using hardware encoder");
+        self.active = Active::Hardware(encoder);
+        Ok(())
+    }
+
+    /// Encodes with the hardware encoder. One that fails is replaced once by a
+    /// new one, which starts with a keyframe. On an error none is active.
+    fn encode_on_hardware(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
+        let error = match self.try_hardware(frame, force_keyframe) {
+            Ok(encoded) => return Ok(encoded),
+            Err(e) => e,
+        };
+        if frame.gpu.is_none() || !self.gate.may_restart(Instant::now()) {
+            return Err(error);
         }
+        tracing::warn!(error = format!("{error:#}"), "hardware encoder failed, starting a new one");
+        self.start_hardware(frame).with_context(|| format!("cannot restart after: {error:#}"))?;
+        self.try_hardware(frame, true)
+    }
+
+    /// Releases the hardware encoder if it fails, so another one can be created.
+    fn try_hardware(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
+        let Active::Hardware(encoder) = &mut self.active else { bail!("no hardware encoder") };
+        let result = match frame.gpu {
+            Some(_) => encoder.encode(frame, force_keyframe),
+            None => Err(anyhow!("frame is not in graphics memory")),
+        };
+        result.inspect_err(|_| self.active = Active::Undecided)
     }
 
     fn use_software(&mut self, reason: &str) -> Result<()> {
@@ -89,23 +132,17 @@ impl PreferHardware {
 }
 
 impl VideoEncoder for PreferHardware {
-    /// A frame the hardware encoder fails on is encoded again with openh264
-    /// at once, so a screen that then stays static still shows it.
+    /// A frame the hardware encoder fails on is encoded again at once, so a
+    /// screen that then stays static still shows it.
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
         if matches!(self.active, Active::Undecided) {
             self.choose(frame)?;
         }
-        if let Active::Hardware(encoder) = &mut self.active {
-            let result = match frame.gpu {
-                Some(_) => encoder.encode(frame, force_keyframe),
-                None => Err(anyhow!("frame is not in graphics memory")),
-            };
-            let error = match result {
+        if matches!(self.active, Active::Hardware(_)) {
+            let error = match self.encode_on_hardware(frame, force_keyframe) {
                 Ok(encoded) => return Ok(encoded),
                 Err(e) => format!("{e:#}"),
             };
-            // Releases the hardware encoder before openh264 is created.
-            self.active = Active::Undecided;
             self.gate.close(error.clone());
             self.use_software(&format!("hardware encoder failed: {error}"))?;
         }
@@ -141,7 +178,8 @@ impl VideoEncoder for PreferHardware {
     }
 }
 
-/// Hardware encoder for tests: outputs `[HARDWARE_MARK]` until `fail_encode` is set.
+/// Hardware encoder for tests: outputs `[HARDWARE_MARK]` until `fail_encode` is
+/// set. The first `broken` ones always fail.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -155,6 +193,8 @@ pub(crate) mod test_support {
         pub created: AtomicU32,
         pub fail_create: AtomicBool,
         pub fail_encode: AtomicBool,
+        /// This many encoders fail, starting with the first one created.
+        pub broken: AtomicU32,
         pub fail_set_bitrate: AtomicBool,
         /// Bitrate the latest encoder was created with or changed to.
         pub bitrate: AtomicU32,
@@ -164,10 +204,10 @@ pub(crate) mod test_support {
         pub fn factory(self: &Arc<Self>) -> HardwareFactory {
             let shared = self.clone();
             Arc::new(move |_, settings| {
-                shared.created.fetch_add(1, Ordering::SeqCst);
+                let number = shared.created.fetch_add(1, Ordering::SeqCst);
                 anyhow::ensure!(!shared.fail_create.load(Ordering::SeqCst), "no encoder");
                 shared.bitrate.store(settings.bitrate, Ordering::SeqCst);
-                let encoder = Box::new(FakeEncoder(shared.clone()));
+                let encoder = Box::new(FakeEncoder { shared: shared.clone(), number });
                 Ok(HardwareEncoder { encoder, name: "fake".into(), adapter: "fake".into() })
             })
         }
@@ -177,17 +217,22 @@ pub(crate) mod test_support {
         }
     }
 
-    struct FakeEncoder(Arc<FakeHardware>);
+    struct FakeEncoder {
+        shared: Arc<FakeHardware>,
+        /// How many were created before it.
+        number: u32,
+    }
 
     impl VideoEncoder for FakeEncoder {
         fn encode(&mut self, _frame: &RawFrame, force: bool) -> Result<Option<EncodedFrame>> {
-            anyhow::ensure!(!self.0.fail_encode.load(Ordering::SeqCst), "encoder broke");
+            let broken = self.number < self.shared.broken.load(Ordering::SeqCst);
+            anyhow::ensure!(!broken && !self.shared.fail_encode.load(Ordering::SeqCst), "encoder broke");
             Ok(Some(EncodedFrame { data: vec![HARDWARE_MARK], keyframe: force }))
         }
 
         fn set_bitrate(&mut self, bps: u32) -> Result<()> {
-            anyhow::ensure!(!self.0.fail_set_bitrate.load(Ordering::SeqCst), "bitrate is fixed");
-            self.0.bitrate.store(bps, Ordering::SeqCst);
+            anyhow::ensure!(!self.shared.fail_set_bitrate.load(Ordering::SeqCst), "bitrate is fixed");
+            self.shared.bitrate.store(bps, Ordering::SeqCst);
             Ok(())
         }
 
@@ -269,9 +314,48 @@ mod tests {
 
         hardware.fail_encode.store(false, Ordering::SeqCst);
         assert_software_keyframe(build(&hardware, &gate).encode(&gpu_frame(), true).unwrap());
-        assert_eq!(hardware.created(), 1, "same connection stays on openh264");
+        assert_eq!(hardware.created(), 2, "same connection stays on openh264 after one restart");
         build(&hardware, &HardwareGate::default()).encode(&gpu_frame(), true).unwrap();
-        assert_eq!(hardware.created(), 2, "new connection tries hardware again");
+        assert_eq!(hardware.created(), 3, "new connection tries hardware again");
+    }
+
+    #[test]
+    fn a_failed_hardware_encoder_is_replaced_by_a_new_one() {
+        let hardware = Arc::new(FakeHardware::default());
+        let mut encoder = preferring(&hardware);
+        encoder.encode(&gpu_frame(), true).unwrap();
+        encoder.set_bitrate(70_000).unwrap();
+        hardware.broken.store(1, Ordering::SeqCst);
+        let encoded = encoder.encode(&gpu_frame(), false).unwrap().unwrap();
+        assert_eq!((encoded.data, encoded.keyframe), (vec![HARDWARE_MARK], true));
+        assert_eq!((hardware.created(), encoder.gate.failure()), (2, None));
+        assert_eq!(hardware.bitrate.load(Ordering::SeqCst), 70_000);
+
+        // The new one fails soon after, which closes the gate.
+        hardware.broken.store(2, Ordering::SeqCst);
+        assert_software_keyframe(encoder.encode(&gpu_frame(), false).unwrap());
+        assert_eq!((hardware.created(), encoder.gate.failure()), (2, Some("encoder broke")));
+    }
+
+    #[test]
+    fn only_failures_in_quick_succession_prevent_a_restart() {
+        let (gate, start) = (HardwareGate::default(), Instant::now());
+        let after = |seconds| start + Duration::from_secs(seconds);
+        assert!(gate.may_restart(start));
+        assert!(gate.clone().may_restart(after(60)));
+        assert!(!gate.may_restart(after(119)), "counted from the latest failure");
+    }
+
+    #[test]
+    fn failed_restart_falls_back() {
+        let (hardware, gate) = (Arc::new(FakeHardware::default()), HardwareGate::default());
+        let mut encoder = build(&hardware, &gate);
+        encoder.encode(&gpu_frame(), true).unwrap();
+        hardware.broken.store(1, Ordering::SeqCst);
+        hardware.fail_create.store(true, Ordering::SeqCst);
+        assert_software_keyframe(encoder.encode(&gpu_frame(), false).unwrap());
+        let reason = gate.failure().unwrap();
+        assert!(reason.contains("encoder broke") && reason.contains("no encoder"), "{reason}");
     }
 
     #[test]

@@ -7,13 +7,17 @@ pub mod bridge;
 mod connection;
 pub mod daemon;
 mod dirs;
+mod external;
 mod history;
 mod outbox;
+mod progress;
 mod pty;
 pub mod query;
 mod screen;
 mod session;
 mod store;
+mod takeover;
+mod watch;
 
 use std::sync::{Mutex, MutexGuard};
 

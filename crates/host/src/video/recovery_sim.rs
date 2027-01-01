@@ -10,7 +10,7 @@ use openh264::formats::YUVSource;
 use super::link_sim::{scrolling, Net, Screen, Sim, HEIGHT, HIGH, M1, M3, WIDTH};
 use super::scale::Scaler;
 use super::size::scaled_size;
-use super::test_support::{gray_frame, plane_psnr, text_page};
+use super::test_support::{gray_frame, noise_luma, plane_psnr, text_page};
 use super::{openh264_factory, RawFrame};
 
 /// How long the picture is watched after the last change, in ms.
@@ -141,20 +141,11 @@ fn full_size_picture_gets_sharp_at_1_mbps() {
     after_turning_pages(M1);
 }
 
-fn noise(seed: u64) -> RawFrame {
-    let mut state = seed + 1;
-    let mut next = || {
-        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        (state >> 56) as u8
-    };
-    gray_frame(WIDTH, HEIGHT, (0..WIDTH * HEIGHT).map(|_| next()).collect())
-}
-
 /// openh264 cannot get noise near its bitrate, and then skips frames for long.
 /// The frames sent before the last change are too big to check delays.
 #[test]
 fn picture_gets_sharp_after_noise() {
-    let screen = slides(100, 51, |n| if n < 50 { noise(n) } else { text_page(WIDTH, HEIGHT, 0) });
+    let screen = slides(100, 51, |n| if n < 50 { gray_frame(WIDTH, HEIGHT, noise_luma(WIDTH, HEIGHT, n)) } else { text_page(WIDTH, HEIGHT, 0) });
     let recovery = recover(M3, screen, 5_001);
     assert!(recovery.complete <= 10_000);
 }

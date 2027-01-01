@@ -64,3 +64,4 @@ tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 portable-pty = "0.9"
+serde_json.workspace = true

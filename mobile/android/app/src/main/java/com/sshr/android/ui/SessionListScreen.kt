@@ -29,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.sshr.android.R
@@ -36,6 +37,7 @@ import com.sshr.android.Screen
 import com.sshr.android.SshrApp
 import com.sshr.android.session.HostController
 import com.sshr.android.session.running
+import com.sshr.core.ExternalInfo
 import com.sshr.core.HistoryItem
 import com.sshr.core.SessionInfo
 import com.sshr.core.SessionKind
@@ -61,7 +63,7 @@ fun SessionListScreen(app: SshrApp, controller: HostController) {
             }
             sessionGroups(controller, onClose = { if (it.running) closing = it else controller.endSession(it.id) })
             historyGroup(controller) { item ->
-                val active = item.activeSession
+                val active = controller.sessionOf(item)
                 if (active != null) controller.openSession(active) else resuming = item
             }
         }
@@ -89,13 +91,13 @@ private fun ResumeDialog(controller: HostController, item: HistoryItem, onDone: 
         "恢复这个会话？",
         confirm = "恢复",
         onConfirm = {
-            controller.create(SessionKind.CLAUDE, item.cwd, item.claudeSessionId)
+            controller.resume(item)
             onDone()
         },
         onDismiss = onDone,
     ) {
         Text(item.title, maxLines = 3, overflow = TextOverflow.Ellipsis)
-        Text("如果这个会话还在别的终端里运行，请先在那边关掉，否则两边会同时写同一份记录。")
+        Text("恢复后接着原来的对话。正在别的终端里运行的会话列在“其他位置运行中”，请到那里继续；没有列出、但你知道它还在运行的，请先在那边关掉，否则两边会同时写同一份记录。")
     }
 }
 
@@ -112,6 +114,10 @@ private fun LazyListScope.sessionGroups(controller: HostController, onClose: (Se
     item { GroupTitle("运行中") }
     if (running.isEmpty()) item { Hint("还没有会话") }
     items(running, key = { "s${it.id}" }) { SessionRow(controller, it, onClose) }
+    if (controller.external.isNotEmpty()) {
+        item { GroupTitle("其他位置运行中") }
+        items(controller.external, key = { "e${it.session.process.pid}-${it.session.process.startedAt}" }) { ExternalRow(controller, it) }
+    }
     if (finished.isNotEmpty()) {
         item { GroupTitle("已结束") }
         items(finished, key = { "s${it.id}" }) { SessionRow(controller, it, onClose) }
@@ -127,8 +133,14 @@ private fun LazyListScope.historyGroup(controller: HostController, onResume: (Hi
     }
     if (controller.history.isEmpty()) item { Hint("最近 30 天没有记录") }
     items(controller.history, key = { "h${it.claudeSessionId}" }) { item ->
-        val age = age(System.currentTimeMillis() / 1000 - item.updatedAt.toLong())
-        ListRow(item.title, "$age · ${shorten(item.cwd, controller.home)}", enabled = controller.connected, onClick = { onResume(item) })
+        val running = controller.sessionOf(item) != null
+        ListRow(
+            item.title,
+            historyDetail(item, System.currentTimeMillis() / 1000, running, controller.home),
+            enabled = controller.connected,
+            onClick = { onResume(item) },
+            leading = { if (running) RunningDot() },
+        )
     }
 }
 
@@ -140,11 +152,29 @@ private fun SessionRow(controller: HostController, session: SessionInfo, onClose
         "${kindName(session.kind)} · ${shorten(session.cwd, controller.home)}",
         enabled = true,
         onClick = { controller.openSession(session.id) },
-        leading = { Box(Modifier.padding(end = 10.dp).size(8.dp).background(if (session.running) RunningColor else muted, CircleShape)) },
+        leading = { if (session.running) RunningDot() else Dot(muted) },
         trailing = {
             val description = if (session.running) "结束并关闭会话" else "从列表中移除"
             SymbolButton(R.drawable.ic_close, description, enabled = controller.connected) { onClose(session) }
         },
+    )
+}
+
+@Composable
+private fun RunningDot() = Dot(RunningColor)
+
+@Composable
+private fun Dot(color: Color) = Box(Modifier.padding(end = 10.dp).size(8.dp).background(color, CircleShape))
+
+@Composable
+private fun ExternalRow(controller: HostController, info: ExternalInfo) {
+    ListRow(
+        info.session.title,
+        externalDetail(info, controller.home),
+        enabled = true,
+        onClick = { controller.watch(info) },
+        warning = info.shared,
+        leading = { RunningDot() },
     )
 }
 
@@ -154,6 +184,7 @@ fun ListRow(
     detail: String?,
     enabled: Boolean,
     onClick: () -> Unit,
+    warning: String? = null,
     leading: @Composable () -> Unit = {},
     trailing: @Composable () -> Unit = {},
 ) {
@@ -168,6 +199,7 @@ fun ListRow(
                 val color = MaterialTheme.colorScheme.onSurfaceVariant
                 Text(detail, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = color)
             }
+            if (warning != null) Text(warning, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
         trailing()
     }

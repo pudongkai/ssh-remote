@@ -1,8 +1,18 @@
 package com.sshr.android.ui
 
+import com.sshr.core.ExternalInfo
+import com.sshr.core.HistoryItem
 import com.sshr.core.SessionKind
 
 fun kindName(kind: SessionKind): String = if (kind == SessionKind.CLAUDE) "Claude" else "终端"
+
+/** Where a session elsewhere runs and what it is doing. */
+fun externalDetail(info: ExternalInfo, home: String): String =
+    listOfNotNull(info.source, info.status, shorten(info.session.cwd, home)).joinToString(" · ")
+
+/** When a past session was last used, and whether it runs on sshr now. */
+fun historyDetail(item: HistoryItem, now: Long, running: Boolean, home: String): String =
+    listOfNotNull("运行中".takeIf { running }, age(now - item.updatedAt.toLong()), shorten(item.cwd, home)).joinToString(" · ")
 
 /** `path` with the home directory as `~`. */
 fun shorten(path: String, home: String): String {

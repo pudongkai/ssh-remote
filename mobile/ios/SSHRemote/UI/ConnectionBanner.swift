@@ -23,6 +23,9 @@ struct StatusBanners: View {
         if let error = controller.error {
             Banner(text: error, isError: true) { Button("知道了", action: controller.dismissError) }
         }
+        if let news = controller.news {
+            Banner(text: news) { Button("知道了", action: controller.dismissNews) }
+        }
     }
 
     /// There is no way to ask for the state of the permission. Without it,

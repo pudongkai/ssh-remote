@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod conn;
+mod external;
 mod keys;
 mod list;
 #[cfg(unix)]

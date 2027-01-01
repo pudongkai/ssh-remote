@@ -4,8 +4,14 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use sshr_proto::term::client::{accept_hello, paste, Ended, Subscriptions};
-use sshr_proto::term::{ClientKind, SessionInfo, SessionState, TermHello, MAX_INPUT_LEN, TERM_PING_INTERVAL};
+use sshr_proto::term::client::{
+    accept_hello, history_without_external, paste, running_here, supports_external, Ended, ProgressLog, Subscriptions,
+    TAKE_OVER_UNANSWERED, TAKE_OVER_WAIT,
+};
+use sshr_proto::term::{
+    ClientKind, ExternalProcess, ExternalSession, HistoryItem, ProgressState, SessionInfo, SessionState, TermHello,
+    MAX_INPUT_LEN, TERM_PING_INTERVAL,
+};
 use sshr_proto::{TermMessage, IDLE_TIMEOUT};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -15,7 +21,9 @@ use tokio::time::{interval_at, sleep_until, Instant, MissedTickBehavior};
 
 use crate::keys::parse_private_key;
 use crate::ssh::{Credentials, Incoming, Link, Outgoing, Target};
-use crate::{reconnect, Auth, ClientError, Config, ConnectionState, Listener, UnsentText};
+use crate::{
+    reconnect, Auth, ClientError, Config, ConnectionState, ExternalInfo, Listener, ProgressUpdate, UnsentText,
+};
 
 /// How long a connection or an attempt gets to prove itself after the
 /// network changed.
@@ -47,6 +55,24 @@ struct Unconfirmed {
     text: String,
 }
 
+/// Request to end a process elsewhere and continue its Claude session here.
+#[derive(Clone)]
+pub(crate) struct TakeOver {
+    pub claude_session_id: String,
+    pub process: ExternalProcess,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// A `TakeOver` without a result so far.
+struct PendingTakeOver {
+    request: TakeOver,
+    /// The connection that would have brought the result is gone.
+    lost: bool,
+    /// When to stop looking for the session in the lists of a new connection.
+    give_up_at: Option<Instant>,
+}
+
 #[derive(Default)]
 struct State {
     /// Number of the current run; results of earlier ones are ignored.
@@ -67,6 +93,13 @@ struct State {
     ping: u64,
     /// The network changed, and the connection has not proved itself yet.
     doubtful: bool,
+    /// The host of the current connection knows about sessions elsewhere.
+    supports_external: bool,
+    external: Vec<ExternalSession>,
+    /// As received, with those that run elsewhere.
+    history: Vec<HistoryItem>,
+    progress: Option<ProgressLog>,
+    take_over: Option<PendingTakeOver>,
 }
 
 impl State {
@@ -149,7 +182,97 @@ impl State {
         self.outgoing = None;
         self.live.clear();
         self.doubtful = false;
+        if let Some(pending) = &mut self.take_over {
+            pending.lost = true;
+            pending.give_up_at = None;
+        }
     }
+
+    /// Requests may be sent from now on.
+    fn greeted(&mut self, outgoing: &UnboundedSender<TermMessage>, host_version: &str) {
+        self.outgoing = Some(outgoing.clone());
+        self.supports_external = supports_external(host_version);
+        self.subscriptions.on_request(&TermMessage::WatchExternal);
+        for again in self.subscriptions.rewatch(host_version) {
+            self.send(again);
+        }
+    }
+
+    /// Sends a request that only some hosts understand.
+    fn send_external(&mut self, msg: TermMessage) -> bool {
+        self.subscriptions.on_request(&msg);
+        self.supports_external && self.send(msg)
+    }
+
+    fn visible_history(&self) -> Vec<HistoryItem> {
+        history_without_external(&self.history, &self.external)
+    }
+
+    /// Takes over a `Progress` message. `None` if it is not about what is
+    /// followed, or was sent before that was opened again.
+    fn apply_progress(&mut self, msg: &TermMessage) -> Option<ProgressUpdate> {
+        let TermMessage::Progress { process, reset, state, .. } = msg else { return None };
+        let log = self.progress.as_mut()?;
+        if log.state().is_none() && !reset && *state != ProgressState::Ended {
+            return None;
+        }
+        let change = log.apply(msg)?;
+        self.subscriptions.on_message(msg);
+        Some(ProgressUpdate {
+            process: *process,
+            state: *state,
+            cleared: change.cleared,
+            dropped: u32::try_from(change.dropped).unwrap_or(u32::MAX),
+            added: change.added,
+        })
+    }
+
+    /// Looks for the session of a `TakeOver` whose result was lost in the
+    /// list of a new connection, and attaches it.
+    fn take_continued(&mut self) -> Option<SessionInfo> {
+        let pending = self.take_over.as_mut().filter(|t| t.lost)?;
+        pending.give_up_at.get_or_insert(Instant::now() + TAKE_OVER_WAIT);
+        let info = running_here(&self.sessions, &pending.request.claude_session_id)?.clone();
+        let TakeOver { cols, rows, .. } = self.take_over.take()?.request;
+        let attach = TermMessage::Attach { id: info.id, cols, rows };
+        self.subscriptions.on_request(&attach);
+        self.send(attach);
+        Some(info)
+    }
+
+    /// Ends the search for the result of a `TakeOver` if the user starts its
+    /// Claude session again instead.
+    fn stop_searching(&mut self, request: &TermMessage) {
+        let started = match request {
+            TermMessage::Create { resume, .. } => resume.clone(),
+            TermMessage::Restart { id } => {
+                self.sessions.iter().find(|s| s.id == *id).and_then(|s| s.claude_session_id.clone())
+            }
+            _ => None,
+        };
+        self.take_over.take_if(|t| t.lost && Some(&t.request.claude_session_id) == started.as_ref());
+    }
+
+    fn give_up_at(&self) -> Option<Instant> {
+        self.take_over.as_ref().and_then(|t| t.give_up_at)
+    }
+
+    /// Forgets the `TakeOver` of this Claude session: its result is known.
+    fn take_over_answered(&mut self, claude_session_id: Option<&str>) {
+        self.take_over.take_if(|pending| Some(pending.request.claude_session_id.as_str()) == claude_session_id);
+    }
+}
+
+/// `list` with the texts for the user.
+fn describe(list: &[ExternalSession]) -> Vec<ExternalInfo> {
+    let info = |session: &ExternalSession| ExternalInfo {
+        source: session.source_label().into(),
+        status: session.status_label().map(String::from),
+        shared: session.shared_label(list),
+        take_over_prompt: session.take_over_prompt(),
+        session: session.clone(),
+    };
+    list.iter().map(info).collect()
 }
 
 /// Applies what `msg` says about a single session to `list`.
@@ -209,6 +332,7 @@ impl Shared {
             task.abort();
         }
         state.disconnected();
+        state.take_over = None;
         let mut returned: Vec<_> = std::iter::from_fn(|| state.take_unconfirmed()).collect();
         returned.extend(std::iter::from_fn(|| state.take_undeliverable()));
         returned
@@ -224,10 +348,43 @@ impl Shared {
         let sent = {
             let mut state = self.state();
             state.subscriptions.on_request(&msg);
+            if state.outgoing.is_some() {
+                state.stop_searching(&msg);
+            }
             state.send(msg)
         };
         tracing::info!(request, sent, "request");
         sent
+    }
+
+    fn request_external(&self, msg: TermMessage, change: impl FnOnce(&mut State)) -> bool {
+        let request = format!("{msg:?}");
+        let sent = {
+            let mut state = self.state();
+            change(&mut state);
+            state.send_external(msg)
+        };
+        tracing::info!(request, sent, "request");
+        sent
+    }
+
+    pub fn open_progress(&self, process: ExternalProcess) -> bool {
+        self.request_external(TermMessage::OpenProgress { process }, |state| {
+            state.progress = Some(ProgressLog::new(process));
+        })
+    }
+
+    pub fn close_progress(&self) -> bool {
+        self.request_external(TermMessage::CloseProgress, |state| state.progress = None)
+    }
+
+    pub fn take_over(&self, request: TakeOver) -> bool {
+        let TakeOver { claude_session_id, process, cols, rows } = request.clone();
+        self.request_external(TermMessage::TakeOver { claude_session_id, process, cols, rows }, |state| {
+            if state.supports_external && state.outgoing.is_some() {
+                state.take_over = Some(PendingTakeOver { request, lost: false, give_up_at: None });
+            }
+        })
     }
 
     pub fn detach(&self, id: u64) -> Vec<String> {
@@ -372,6 +529,7 @@ impl Run {
         loop {
             let silent_until = last_data + IDLE_TIMEOUT;
             let deadline = probe.as_ref().map_or(silent_until, |p| silent_until.min(p.sent + NETWORK_GRACE));
+            let give_up_at = self.update(|state| state.give_up_at()).flatten();
             tokio::select! {
                 // Data that is already here counts before a deadline that
                 // passed while the listener was busy. The first branch is
@@ -410,6 +568,7 @@ impl Run {
                     });
                     probe = Some(Probe { seq: seq.unwrap_or(0), sent });
                 }
+                () = sleep_until(give_up_at.unwrap_or(deadline)), if give_up_at.is_some() => self.give_up_continuing(),
                 () = sleep_until(deadline) => match probe {
                     // A large message is on its way ahead of the answer.
                     Some(p) if last_data > p.sent + SETTLE => {
@@ -438,7 +597,8 @@ impl Run {
                     let ack = accept_hello(msg)?;
                     tracing::info!(host_version = ack.host_version, "session service connected");
                     *phase = Phase::Listing(Vec::new());
-                    self.update(|state| state.outgoing = Some(outgoing.clone()));
+                    self.update(|state| state.greeted(outgoing, &ack.host_version));
+                    self.forget_unsupported();
                     let (host_version, home_dir, user) = (ack.host_version, ack.home_dir, ack.user);
                     self.report(ConnectionState::Connected { host_version, home_dir, user });
                     let _ = outgoing.send(TermMessage::ListSessions);
@@ -479,22 +639,68 @@ impl Run {
                 msg => self.receive(msg),
             }
         }
+        self.open_continued();
+    }
+
+    /// Opens the session of a `TakeOver` whose result was lost with the last
+    /// connection, once it runs.
+    fn open_continued(&self) {
+        if let Some(info) = self.update(State::take_continued).flatten() {
+            tracing::info!(id = info.id, "found the session after a lost result");
+            self.tell(|l| l.on_opened(info));
+        }
+    }
+
+    /// Reports a `TakeOver` whose session did not appear in time.
+    fn give_up_continuing(&self) {
+        let given_up = self.update(|state| state.take_over.take_if(|t| t.give_up_at.is_some()));
+        if let Some(PendingTakeOver { request, .. }) = given_up.flatten() {
+            tracing::warn!(request.claude_session_id, "no session after a lost result");
+            self.tell(|l| l.on_take_over_failed(request.claude_session_id, TAKE_OVER_UNANSWERED.into()));
+        }
+    }
+
+    /// The host may be an older version than the one connected before.
+    fn forget_unsupported(&self) {
+        if self.update(|state| !state.supports_external && !state.external.is_empty()) == Some(true) {
+            self.change_external(Vec::new());
+        }
+    }
+
+    fn change_external(&self, list: Vec<ExternalSession>) {
+        let infos = describe(&list);
+        let history = self.update(|state| {
+            let before = state.visible_history();
+            state.external = list;
+            Some(state.visible_history()).filter(|now| *now != before)
+        });
+        self.tell(|l| l.on_external(infos));
+        if let Some(history) = history.flatten() {
+            self.tell(|l| l.on_history(history));
+        }
     }
 
     /// The host has subscribed this client to a session it started.
     fn opened(&self, info: SessionInfo) {
-        self.update(|state| state.subscriptions.on_message(&TermMessage::Created(info.clone())));
+        self.update(|state| {
+            state.take_over_answered(info.claude_session_id.as_deref());
+            state.subscriptions.on_message(&TermMessage::Created(info.clone()));
+        });
         self.tell(|l| l.on_opened(info));
     }
 
     fn receive(&self, msg: TermMessage) {
         match msg {
-            TermMessage::Sessions(list) => self.change_sessions(|state| state.sessions = list),
+            TermMessage::Sessions(list) => {
+                self.change_sessions(|state| state.sessions = list);
+                self.open_continued();
+            }
             TermMessage::SessionChanged(_) | TermMessage::Removed { .. } => {
                 self.change_sessions(|state| {
                     state.subscriptions.on_message(&msg);
                     apply_change(&mut state.sessions, &msg);
                 });
+                self.open_continued();
             }
             TermMessage::Created(ref info) => {
                 self.change_sessions(|state| apply_change(&mut state.sessions, &msg));
@@ -506,7 +712,24 @@ impl Run {
                 self.update(|state| state.deliver_queued());
             }
             TermMessage::Output { id, data } => self.tell(|l| l.on_output(id, data)),
-            TermMessage::History(items) => self.tell(|l| l.on_history(items)),
+            TermMessage::History(items) => {
+                let visible = self.update(|state| {
+                    state.history = items;
+                    state.visible_history()
+                });
+                self.tell(|l| l.on_history(visible.unwrap_or_default()));
+            }
+            TermMessage::ExternalSessions(list) => self.change_external(list),
+            TermMessage::Progress { .. } => {
+                if let Some(update) = self.update(|state| state.apply_progress(&msg)).flatten() {
+                    self.tell(|l| l.on_progress(update));
+                }
+            }
+            TermMessage::TakeOverFailed { claude_session_id, message } => {
+                tracing::warn!(claude_session_id, message, "the session was not continued");
+                self.update(|state| state.take_over_answered(Some(&claude_session_id)));
+                self.tell(|l| l.on_take_over_failed(claude_session_id, message));
+            }
             TermMessage::Dirs { recent, path, entries } => self.tell(|l| l.on_dirs(recent, path, entries)),
             TermMessage::Error { code, message } => {
                 tracing::warn!(?code, message, "the host refused a request");

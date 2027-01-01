@@ -2,11 +2,15 @@
 //! screen, and drawing both. Requests to the host and to the window are
 //! collected in `actions`.
 
+use std::time::Instant;
+
 use egui::{Align, CentralPanel, Event, Frame, Key, KeyboardShortcut, Layout, Margin, Modal, Modifiers, Panel, RichText, ScrollArea, TextEdit, Ui};
-use sshr_proto::term::{ErrorCode, HistoryItem, SessionInfo, SessionKind, SessionState, MAX_INPUT_LEN};
+use sshr_proto::term::client::{history_without_external, session_of, TAKE_OVER_UNANSWERED};
+use sshr_proto::term::{ErrorCode, ExternalProcess, HistoryItem, SessionInfo, SessionKind, SessionState, MAX_INPUT_LEN};
 use sshr_proto::TermMessage;
 
 use super::conn::{ConnState, TermEvent};
+use super::external::{Elsewhere, PageAction};
 use super::keys;
 use super::list::{kind_name, shorten, ListAction, SessionList};
 use super::new_claude::{DialogAction, NewClaude};
@@ -59,6 +63,7 @@ enum Dialog {
     NewClaude(NewClaude),
     ConfirmClose(u64),
     ConfirmResume(HistoryItem),
+    ConfirmTakeOver(ExternalProcess),
 }
 
 pub struct TermUi {
@@ -71,6 +76,8 @@ pub struct TermUi {
     /// Columns and rows that fit into the window.
     size: (u16, u16),
     shown: Option<Shown>,
+    /// Sessions that run elsewhere. Progress of one takes the place of `shown`.
+    elsewhere: Elsewhere,
     dialog: Option<Dialog>,
     /// A `Create` or `Restart` was sent and not answered yet.
     creating: bool,
@@ -85,11 +92,15 @@ pub struct TermUi {
     unconfirmed: Vec<Unconfirmed>,
     /// `seq` of the last `Ping`.
     ping: u64,
+    /// News that is not a problem.
+    notice: Option<String>,
     /// Why text is back in the input box.
     put_back: Option<String>,
     /// Shown after a login failed for lack of a (right) password.
     password: Option<String>,
     focus: Option<egui::Id>,
+    /// Height of the title bar when last drawn.
+    title_height: f32,
 }
 
 /// Size assumed until the window was drawn once.
@@ -121,6 +132,7 @@ impl TermUi {
             home: String::new(),
             size: INITIAL_SIZE,
             shown: None,
+            elsewhere: Elsewhere::default(),
             dialog: None,
             creating: false,
             listed: false,
@@ -130,9 +142,11 @@ impl TermUi {
             queued: Vec::new(),
             unconfirmed: Vec::new(),
             ping: 0,
+            notice: None,
             put_back: None,
             password: None,
             focus: None,
+            title_height: 0.0,
         }
     }
 
@@ -178,11 +192,13 @@ impl TermUi {
         }
         self.creating = false;
         self.listed = false;
+        self.elsewhere.on_disconnected();
         self.return_unconfirmed();
         if let ConnState::Connected(ack) = &state {
             self.home = ack.home_dir.clone();
             self.password = None;
             self.error = None;
+            self.actions.extend(self.elsewhere.on_connected(&ack.host_version).map(UiAction::Send));
         }
         self.conn = state;
         if self.connected() {
@@ -224,6 +240,18 @@ impl TermUi {
             }
             TermMessage::Pong { seq } => self.unconfirmed.retain(|sent| sent.ping > seq),
             TermMessage::Error { code, message } => self.on_error(code, message),
+            TermMessage::ExternalSessions(list) => {
+                if self.elsewhere.on_list(list) {
+                    self.send(TermMessage::ListHistory);
+                }
+            }
+            TermMessage::Progress { .. } => self.elsewhere.on_progress(&msg),
+            TermMessage::TakeOverFailed { claude_session_id, message }
+                if self.elsewhere.on_take_over_failed(&claude_session_id) =>
+            {
+                tracing::warn!(claude_session_id, message, "session not taken over");
+                self.error = Some(message);
+            }
             _ => {}
         }
     }
@@ -242,13 +270,54 @@ impl TermUi {
         }
         self.follow();
         self.sync_size();
+        self.open_continued();
+    }
+
+    /// Opens the session of a `TakeOver` whose answer was lost, once it runs.
+    fn open_continued(&mut self) {
+        let Some((process, info)) = self.elsewhere.take_continued(&self.sessions, Instant::now()) else { return };
+        tracing::info!(id = info.id, pid = process.pid, "found the session after a lost answer");
+        if self.still_waits_for(process) {
+            self.open(info.id);
+        } else {
+            self.notice = Some(continued_notice(&info.title));
+        }
+    }
+
+    /// Reports a `TakeOver` whose answer was lost and whose session did not
+    /// appear in time.
+    fn give_up_continuing(&mut self, now: Instant) {
+        if let Some(claude_session_id) = self.elsewhere.give_up(now) {
+            tracing::warn!(claude_session_id, "no session after a lost answer");
+            self.error = Some(TAKE_OVER_UNANSWERED.into());
+        }
+    }
+
+    /// Whether the user has not gone to another session, or begun to create
+    /// one, since taking `process` over. Keys meant for that one must not
+    /// reach the new one.
+    fn still_waits_for(&self, process: ExternalProcess) -> bool {
+        let creating = self.creating || matches!(self.dialog, Some(Dialog::NewClaude(_)));
+        !creating && self.shown.is_none() && self.elsewhere.watched().is_none_or(|watched| watched == process)
     }
 
     /// The host subscribed this connection to a session it just started.
     fn on_created(&mut self, info: SessionInfo) {
         let (id, size) = (info.id, Some((info.cols, info.rows)));
-        self.dialog = None;
-        self.creating = false;
+        if let Some(process) = self.elsewhere.on_created(&info) {
+            tracing::info!(id, pid = process.pid, "session taken over");
+            self.refresh_if_started(&info);
+            if !self.still_waits_for(process) {
+                self.send(TermMessage::Detach { id });
+                self.notice = Some(continued_notice(&info.title));
+                self.update_session(info);
+                return;
+            }
+        } else {
+            self.dialog = None;
+            self.creating = false;
+            self.refresh_if_started(&info);
+        }
         self.error = None;
         self.update_session(info);
         self.switch_to(id);
@@ -261,8 +330,9 @@ impl TermUi {
     fn on_changed(&mut self, info: SessionInfo) {
         let (id, cols, rows) = (info.id, info.cols, info.rows);
         let was_running = self.running(id);
+        let started = !was_running && info.state == SessionState::Running;
+        self.refresh_if_started(&info);
         self.update_session(info);
-        let started = !was_running && self.running(id);
         if let Some(shown) = self.shown.as_mut().filter(|s| s.id == id) {
             if shown.live {
                 shown.view.set_size(cols, rows);
@@ -279,6 +349,17 @@ impl TermUi {
         self.follow();
         if was_running && !self.running(id) {
             self.return_undeliverable();
+            self.send(TermMessage::ListHistory);
+        }
+        if self.listed {
+            self.open_continued();
+        }
+    }
+
+    /// Fetches the history, which marks the conversations that are running, if
+    /// `info` is news of another one.
+    fn refresh_if_started(&mut self, info: &SessionInfo) {
+        if info.kind == SessionKind::Claude && info.state == SessionState::Running && !self.running(info.id) {
             self.send(TermMessage::ListHistory);
         }
     }
@@ -398,9 +479,38 @@ impl TermUi {
         if let Some(old) = self.shown.take().filter(|s| s.id != id) {
             self.send(TermMessage::Detach { id: old.id });
         }
+        self.actions.extend(self.elsewhere.close().map(UiAction::Send));
         let view = TermView::new(self.size.0, self.size.1);
         self.shown = Some(Shown { id, view, live: false, requested: None, attached: None, restarting: false });
         self.focus = Some(term_view::terminal_id());
+    }
+
+    /// Shows the progress of a session elsewhere instead of the current one.
+    fn watch(&mut self, process: ExternalProcess) {
+        let Some(request) = self.elsewhere.open(process) else { return };
+        self.error = None;
+        if let Some(old) = self.shown.take() {
+            self.send(TermMessage::Detach { id: old.id });
+        }
+        self.send(request);
+    }
+
+    /// Shows the progress of this Claude session if it runs elsewhere, where
+    /// it must not be started a second time.
+    fn watch_if_elsewhere(&mut self, claude_session_id: &str) -> bool {
+        let process = self.elsewhere.process_of(claude_session_id);
+        process.map(|process| self.watch(process)).is_some()
+    }
+
+    fn resume(&mut self, item: &HistoryItem) {
+        if !self.watch_if_elsewhere(&item.claude_session_id) {
+            self.create(SessionKind::Claude, item.cwd.clone(), Some(item.claude_session_id.clone()));
+        }
+    }
+
+    fn take_over(&mut self, process: ExternalProcess) {
+        self.error = None;
+        self.actions.extend(self.elsewhere.take_over(process, self.size).map(UiAction::Send));
     }
 
     fn create(&mut self, kind: SessionKind, cwd: String, resume: Option<String>) {
@@ -409,11 +519,21 @@ impl TermUi {
         }
         self.creating = true;
         self.error = None;
+        if let Some(claude_session_id) = &resume {
+            self.elsewhere.stop_searching(claude_session_id);
+        }
         let (cols, rows) = self.size;
         self.send(TermMessage::Create { kind, cwd, resume, cols, rows });
     }
 
     fn restart(&mut self, id: u64) {
+        let claude_session_id = self.info(id).and_then(|s| s.claude_session_id.clone());
+        if let Some(claude_session_id) = claude_session_id {
+            if self.watch_if_elsewhere(&claude_session_id) {
+                return;
+            }
+            self.elsewhere.stop_searching(&claude_session_id);
+        }
         self.creating = true;
         self.error = None;
         if let Some(shown) = self.shown.as_mut().filter(|s| s.id == id) {
@@ -511,14 +631,29 @@ impl TermUi {
     // Drawing.
 
     pub fn show(&mut self, ui: &mut Ui) {
+        let now = Instant::now();
+        self.give_up_continuing(now);
+        if let Some(at) = self.elsewhere.give_up_at() {
+            ui.ctx().request_repaint_after(at.saturating_duration_since(now));
+        }
         self.font_shortcuts(ui);
         let fill = ui.visuals().panel_fill;
         let side = Frame::new().fill(fill).inner_margin(Margin::symmetric(10, 0));
         Panel::left("sessions").frame(side).default_size(270.0).size_range(200.0..=460.0).show(ui, |ui| self.list_panel(ui));
         let bar = Frame::new().fill(fill).inner_margin(Margin::symmetric(10, 6));
-        Panel::top("title").frame(bar).show(ui, |ui| self.title_bar(ui));
-        Panel::bottom("input").frame(bar).show(ui, |ui| self.input_bar(ui));
-        CentralPanel::default().frame(Frame::new().fill(term_view::BACKGROUND)).show(ui, |ui| self.terminal(ui));
+        let title = Panel::top("title").frame(bar).show(ui, |ui| self.title_bar(ui));
+        // A panel gets the height of its content one frame late.
+        let height = title.response.rect.height();
+        if std::mem::replace(&mut self.title_height, height) != height {
+            ui.ctx().request_repaint();
+        }
+        if self.elsewhere.watched().is_some() {
+            let page = Frame::new().fill(fill).inner_margin(Margin { left: 16, right: 6, top: 4, bottom: 4 });
+            CentralPanel::default().frame(page).show(ui, |ui| self.elsewhere.show_progress(ui, self.font_size as f32));
+        } else {
+            Panel::bottom("input").frame(bar).show(ui, |ui| self.input_bar(ui));
+            CentralPanel::default().frame(Frame::new().fill(term_view::BACKGROUND)).show(ui, |ui| self.terminal(ui));
+        }
         self.show_dialog(ui);
         if let Some(id) = self.focus.take() {
             ui.memory_mut(|m| m.request_focus(id));
@@ -541,9 +676,11 @@ impl TermUi {
     fn list_panel(&mut self, ui: &mut Ui) {
         let list = SessionList {
             sessions: &self.sessions,
-            history: &self.history,
+            external: self.elsewhere.sessions(),
+            history: &history_without_external(&self.history, self.elsewhere.sessions()),
             home: &self.home,
             shown: self.shown.as_ref().map(|s| s.id),
+            watched: self.elsewhere.watched(),
             connected: self.connected(),
         };
         match list.show(ui) {
@@ -551,7 +688,8 @@ impl TermUi {
             Some(ListAction::Open(id)) => self.open(id),
             Some(ListAction::Close(id)) if self.running(id) => self.dialog = Some(Dialog::ConfirmClose(id)),
             Some(ListAction::Close(id)) => self.send(TermMessage::Close { id }),
-            Some(ListAction::Resume(item)) => match item.active_session {
+            Some(ListAction::Watch(process)) => self.watch(process),
+            Some(ListAction::Resume(item)) => match session_of(&item, &self.sessions) {
                 Some(id) => self.open(id),
                 None => self.dialog = Some(Dialog::ConfirmResume(item)),
             },
@@ -566,7 +704,10 @@ impl TermUi {
 
     fn title_bar(&mut self, ui: &mut Ui) {
         let p = palette(ui);
-        let info = self.shown.as_ref().and_then(|s| self.info(s.id)).cloned();
+        let session = self.shown.as_ref().and_then(|s| self.info(s.id));
+        let heading = session
+            .map(|info| (info.title.clone(), format!("{} · {}", kind_name(info.kind), shorten(&info.cwd, &self.home))))
+            .or_else(|| self.elsewhere.heading(&self.home));
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (text, color) = match &self.conn {
@@ -582,12 +723,11 @@ impl TermUi {
                     }
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let Some(info) = info else {
+                    let Some((title, detail)) = heading else {
                         ui.label(RichText::new("没有打开会话").color(p.muted));
                         return;
                     };
-                    ui.label(RichText::new(&info.title).font(title_font(ui.ctx(), 14.0)));
-                    let detail = format!("{} · {}", kind_name(info.kind), shorten(&info.cwd, &self.home));
+                    ui.label(RichText::new(title).font(title_font(ui.ctx(), 14.0)));
                     ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p.muted)).truncate());
                 });
             });
@@ -608,7 +748,13 @@ impl TermUi {
             _ => {}
         }
         dismissible(ui, &mut self.error, true);
+        dismissible(ui, &mut self.notice, false);
         dismissible(ui, &mut self.put_back, false);
+        match self.elsewhere.show_header(ui, self.connected()) {
+            Some(PageAction::TakeOver(process)) => self.dialog = Some(Dialog::ConfirmTakeOver(process)),
+            Some(PageAction::OpenSession(id)) => self.open(id),
+            None => {}
+        }
         let finished = self.shown.as_ref().and_then(|s| self.info(s.id)).filter(|s| s.state != SessionState::Running);
         let Some(info) = finished else { return };
         let id = info.id;
@@ -643,6 +789,7 @@ impl TermUi {
         if let Some(shown) = &mut self.shown {
             shown.requested = None;
         }
+        self.elsewhere.on_connection_replaced();
         self.actions.push(UiAction::Connect { password });
     }
 
@@ -735,21 +882,41 @@ impl TermUi {
                 }
             }
             Dialog::ConfirmResume(item) => {
-                let text = format!("恢复“{}”。如果这个会话还在别的终端里运行，请先在那边关掉，两边同时写会弄乱会话记录。", item.title);
+                let text = format!(
+                    "恢复“{}”，接着原来的对话。\n\n正在别的终端里运行的会话列在“其他位置运行中”，请到那里继续。\
+                     没有列出、但你知道它还在运行的，请先在那边关掉，两边同时写会弄乱会话记录。",
+                    item.title
+                );
                 if let Some(confirmed) = confirm(ui, &text, "恢复", connected && !self.creating) {
                     keep = false;
                     if confirmed {
-                        self.create(SessionKind::Claude, item.cwd.clone(), Some(item.claude_session_id.clone()));
+                        self.resume(item);
                     }
                 }
             }
+            // The text follows the state of the session while it is open.
+            Dialog::ConfirmTakeOver(process) => match self.elsewhere.ready_for_take_over(*process) {
+                Some(session) => {
+                    if let Some(confirmed) = confirm(ui, &session.take_over_prompt(), "结束那边并继续", connected) {
+                        keep = false;
+                        if confirmed {
+                            self.take_over(*process);
+                        }
+                    }
+                }
+                None => keep = false,
+            },
         });
         if keep && !modal.should_close() {
             self.dialog = Some(dialog);
-        } else {
+        } else if self.elsewhere.watched().is_none() {
             self.focus = Some(term_view::terminal_id());
         }
     }
+}
+
+fn continued_notice(title: &str) -> String {
+    format!("“{title}”已经在 sshr 里继续，可以从左边“运行中”里打开。")
 }
 
 /// Shows `message` until the user dismisses it.

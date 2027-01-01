@@ -2,17 +2,23 @@
 
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
-use sshr_proto::term::{ClientKind, HistoryItem, SessionInfo, SessionKind, SessionState, TermHello, SNAPSHOT_RESET};
+use sshr_proto::term::client::{history_without_external, running_here, session_of, supports_external, TAKE_OVER_UNANSWERED, TAKE_OVER_WAIT};
+use sshr_proto::term::{ClientKind, ExternalProcess, ExternalSession, HistoryItem, SessionInfo, SessionKind, SessionState, TermHello, SNAPSHOT_RESET};
 use sshr_proto::TermMessage;
 
 use super::cli::TermArgs;
-use super::list::{kind_name, shorten};
 use super::conn::{ConnState, TermClient, TermEvent};
+use super::external::remove_created;
+use super::list::{external_detail, kind_name, shorten};
 use super::local_tty::{self, Keyboard};
 use crate::remote::RemoteProcess;
+
+mod watch;
+
+use watch::{changes, Watched};
 
 /// Ctrl+] as a plain byte, and as sent under the kitty and xterm keyboard
 /// protocols that the remote program may have turned on.
@@ -50,6 +56,7 @@ enum Left {
 #[derive(Debug, PartialEq, Eq)]
 enum Choice {
     Open(u64),
+    Watch(usize),
     Resume(usize),
     NewClaude,
     NewShell,
@@ -93,6 +100,10 @@ pub fn run(args: &TermArgs) -> ExitCode {
         connected: false,
         sessions: Vec::new(),
         history: Vec::new(),
+        supported: false,
+        external: None,
+        watched: None,
+        listing: false,
         home: String::new(),
     };
     let Err(Quit(code)) = shell.run(request);
@@ -107,6 +118,10 @@ enum Request {
     Attach(u64),
     Restart(u64),
     Create { kind: SessionKind, cwd: String, resume: Option<String> },
+    /// Show the progress of a session that runs elsewhere.
+    Watch(ExternalSession),
+    /// End the process, which the user agreed to, and go on here.
+    TakeOver { claude_session_id: String, process: ExternalProcess },
 }
 
 impl Request {
@@ -136,6 +151,14 @@ struct Shell {
     connected: bool,
     sessions: Vec<SessionInfo>,
     history: Vec<HistoryItem>,
+    /// The host knows about Claude sessions that run elsewhere.
+    supported: bool,
+    /// Those sessions; `None` until the current connection reported them.
+    external: Option<Vec<ExternalSession>>,
+    /// The one whose progress is shown.
+    watched: Option<Watched>,
+    /// The user is asked to choose from the list.
+    listing: bool,
     home: String,
 }
 
@@ -149,16 +172,33 @@ impl Shell {
                 request => Some(self.open(request)?),
             };
             if let Some(Left::Ended(message)) = left {
-                println!("{message}\n");
+                println!("{}\n", plain(&message));
             }
             request = self.choose()?;
         }
     }
 
     /// Handles events until `done` holds after one of them, or already does.
-    fn wait_until(&mut self, mut done: impl FnMut(&Shell, Option<&TermMessage>) -> bool) -> Result<(), Quit> {
+    fn wait_until(&mut self, done: impl FnMut(&Shell, Option<&TermMessage>) -> bool) -> Result<(), Quit> {
+        self.wait_until_or(None, done)
+    }
+
+    /// Like `wait_until`, but only until `deadline`.
+    fn wait_until_or(
+        &mut self,
+        deadline: Option<Instant>,
+        mut done: impl FnMut(&Shell, Option<&TermMessage>) -> bool,
+    ) -> Result<(), Quit> {
         while !done(self, None) {
-            let Ok(event) = self.events.recv() else { return Err(Quit(ExitCode::FAILURE)) };
+            let event = match deadline {
+                Some(deadline) => self.events.recv_deadline(deadline),
+                None => self.events.recv().map_err(RecvTimeoutError::from),
+            };
+            let event = match event {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => return Err(Quit(ExitCode::FAILURE)),
+            };
             let Event::Term(event) = event else { continue };
             self.update(&event);
             match &event {
@@ -194,42 +234,68 @@ impl Shell {
         match event {
             TermEvent::State(state) => {
                 self.connected = matches!(state, ConnState::Connected(_));
+                self.external = None;
                 if let ConnState::Connected(ack) = state {
+                    self.supported = supports_external(&ack.host_version);
                     self.home = ack.home_dir.clone();
                 }
             }
             TermEvent::Message(TermMessage::Sessions(list)) => self.sessions = list.clone(),
             TermEvent::Message(TermMessage::History(items)) => self.history = items.clone(),
-            TermEvent::Message(TermMessage::SessionChanged(info) | TermMessage::Created(info)) => {
+            TermEvent::Message(msg @ (TermMessage::SessionChanged(info) | TermMessage::Created(info))) => {
+                if let (TermMessage::Created(_), Some(external)) = (msg, &mut self.external) {
+                    remove_created(external, info);
+                }
                 match self.sessions.iter_mut().find(|s| s.id == info.id) {
                     Some(known) => *known = info.clone(),
                     None => self.sessions.push(info.clone()),
                 }
             }
             TermEvent::Message(TermMessage::Removed { id }) => self.sessions.retain(|s| s.id != *id),
-            TermEvent::Message(_) => {}
+            TermEvent::Message(TermMessage::ExternalSessions(list)) => self.external = Some(list.clone()),
+            TermEvent::Message(msg) => {
+                if let Some(watched) = &mut self.watched {
+                    watched.on_message(msg);
+                }
+            }
         }
+    }
+
+    fn external(&self) -> &[ExternalSession] {
+        self.external.as_deref().unwrap_or_default()
+    }
+
+    /// The process elsewhere that uses this Claude session.
+    fn elsewhere(&self, claude_session_id: &str) -> Option<&ExternalSession> {
+        self.external().iter().find(|s| s.claude_session_id == claude_session_id)
     }
 
     /// Shows the list until the user picks something to open.
     fn choose(&mut self) -> Result<Request, Quit> {
         loop {
             self.refresh()?;
-            print!("{}", render_list(&self.sessions, &self.history, &self.home));
+            // Numbers mean what was printed, whatever changes meanwhile.
+            let external = self.external().to_vec();
+            let history = history_without_external(&self.history, &external);
+            print!("{}", render_list(&self.sessions, &external, &history, &self.home, self.supported));
             let _ = io::stdout().flush();
-            let Some(line) = self.read_line()? else { continue };
-            match parse_choice(&line, &self.sessions, self.history.len().min(HISTORY_SHOWN)) {
+            self.listing = true;
+            let line = self.read_line();
+            self.listing = false;
+            let Some(line) = line? else { continue };
+            match parse_choice(&line, &self.sessions, external.len(), history.len().min(HISTORY_SHOWN)) {
                 None => println!("看不懂这个输入，请按列表里的编号或字母输入。\n"),
                 Some(Choice::Quit) => return Err(Quit(ExitCode::SUCCESS)),
                 Some(Choice::Refresh) => {}
                 Some(Choice::Close(id)) => {
                     self.client.send(TermMessage::Close { id });
                 }
-                Some(Choice::Open(id)) => {
-                    let finished = self.sessions.iter().any(|s| s.id == id && s.state != SessionState::Running);
-                    return Ok(if finished { Request::Restart(id) } else { Request::Attach(id) });
+                Some(Choice::Open(id)) => return Ok(self.open_request(id)),
+                Some(Choice::Watch(index)) => return Ok(Request::Watch(external[index].clone())),
+                Some(Choice::Resume(index)) => {
+                    let elsewhere = self.elsewhere(&history[index].claude_session_id);
+                    return Ok(elsewhere.map_or_else(|| resume_request(&history[index], &self.sessions), |s| Request::Watch(s.clone())));
                 }
-                Some(Choice::Resume(index)) => return Ok(resume_request(&self.history[index])),
                 Some(Choice::NewShell) => {
                     return Ok(Request::Create { kind: SessionKind::Shell, cwd: "~".into(), resume: None });
                 }
@@ -242,13 +308,30 @@ impl Shell {
         }
     }
 
+    /// Starts a finished session again, unless its Claude session runs
+    /// elsewhere by now.
+    fn open_request(&self, id: u64) -> Request {
+        let finished = self.sessions.iter().find(|s| s.id == id && s.state != SessionState::Running);
+        let Some(finished) = finished else { return Request::Attach(id) };
+        let elsewhere = finished.claude_session_id.as_deref().and_then(|claude| self.elsewhere(claude));
+        elsewhere.map_or(Request::Restart(id), |s| Request::Watch(s.clone()))
+    }
+
     /// Reads a line. `None` if the connection was lost meanwhile: then ssh
     /// may ask for a password on the same terminal.
     fn read_line(&mut self) -> Result<Option<String>, Quit> {
+        self.read_line_with(|_| {})
+    }
+
+    /// Like `read_line`, calling `on_events` after the events of each moment.
+    fn read_line_with(&mut self, mut on_events: impl FnMut(&mut Shell)) -> Result<Option<String>, Quit> {
         loop {
             let mut lost = !self.connected;
             while let Ok(event) = self.events.try_recv() {
                 let Event::Term(event) = event else { continue };
+                if let TermEvent::Message(TermMessage::ExternalSessions(list)) = &event {
+                    self.report_changes(list);
+                }
                 self.update(&event);
                 if let TermEvent::State(state) = &event {
                     if !lost {
@@ -261,23 +344,38 @@ impl Shell {
             if lost {
                 return Ok(None);
             }
+            on_events(self);
             if local_tty::input_ready() {
                 return local_tty::read_line().map(Some).ok_or(Quit(ExitCode::SUCCESS));
             }
         }
     }
 
-    /// Fetches both lists.
+    /// Prints how sessions elsewhere differ from what was known before.
+    fn report_changes(&self, list: &[ExternalSession]) {
+        let Some(known) = &self.external else { return };
+        let only = self.watched.as_ref().map(Watched::process);
+        let lines = changes(known, list, only);
+        if !lines.is_empty() {
+            println!("\n{}", lines.join("\n"));
+            if self.listing {
+                println!("（按回车刷新列表）");
+            }
+        }
+    }
+
+    /// Fetches the lists.
     fn refresh(&mut self) -> Result<(), Quit> {
         loop {
             self.wait_until(|shell, _| shell.connected)?;
             self.client.send(TermMessage::ListSessions);
             self.client.send(TermMessage::ListHistory);
-            // The history arrives last. After a disconnect it has to be asked for again.
+            // The history arrives after the sessions. After a disconnect it has to be asked for again.
             let mut arrived = false;
             self.wait_until(|shell, msg| {
                 arrived |= matches!(msg, Some(TermMessage::History(_)));
-                arrived || (msg.is_none() && !shell.connected)
+                let complete = arrived && (shell.external.is_some() || !shell.supported);
+                complete || (msg.is_none() && !shell.connected)
             })?;
             if arrived {
                 return Ok(());
@@ -308,6 +406,11 @@ impl Shell {
 
     /// Opens a session and shows it until the user leaves or it ends.
     fn open(&mut self, request: Request) -> Result<Left, Quit> {
+        let taken_over = match &request {
+            Request::Watch(session) => return self.watch(session),
+            Request::TakeOver { claude_session_id, .. } => Some(claude_session_id.clone()),
+            _ => None,
+        };
         let (cols, rows) = local_tty::size();
         let mut id = match &request {
             Request::Attach(id) | Request::Restart(id) => Some(*id),
@@ -320,7 +423,12 @@ impl Shell {
             Request::Attach(id) => TermMessage::Attach { id, cols, rows },
             Request::Restart(id) => TermMessage::Restart { id },
             Request::Create { kind, cwd, resume } => TermMessage::Create { kind, cwd, resume, cols, rows },
-            Request::List => return Ok(Left::Detached),
+            Request::TakeOver { claude_session_id, process } => {
+                let ExternalProcess { pid, started_at } = process;
+                tracing::info!(pid, started_at, claude_session_id, cols, rows, "taking a session over");
+                TermMessage::TakeOver { claude_session_id, process, cols, rows }
+            }
+            Request::List | Request::Watch(_) => return Ok(Left::Detached),
         };
         self.client.send(msg);
         // Wait for the first picture; until then errors belong to the request.
@@ -333,6 +441,10 @@ impl Shell {
                 }
                 Some(TermMessage::Snapshot { id: shown, data }) if answered && Some(*shown) == id => outcome = Some(Ok(data.clone())),
                 Some(TermMessage::Error { message, .. }) => outcome = Some(Err(message.clone())),
+                Some(TermMessage::TakeOverFailed { claude_session_id, message }) if taken_over.as_ref() == Some(claude_session_id) => {
+                    tracing::warn!(claude_session_id, message, "session not taken over");
+                    outcome = Some(Err(message.clone()));
+                }
                 None if !shell.connected => outcome = Some(Err("连接断开，请重新选择会话".into())),
                 _ => {}
             }
@@ -345,9 +457,35 @@ impl Shell {
                     // Not to be opened by the next connection, unseen.
                     self.client.send(TermMessage::Detach { id });
                 }
-                Ok(Left::Ended(message))
+                match taken_over.filter(|_| !self.connected) {
+                    Some(claude_session_id) => self.resolve_take_over(&claude_session_id),
+                    None => Ok(Left::Ended(message)),
+                }
             }
             _ => Ok(Left::Detached),
+        }
+    }
+
+    /// Finds out after a reconnect how a `TakeOver` went whose answer was
+    /// lost with the connection. The host may still be working on it.
+    fn resolve_take_over(&mut self, claude_session_id: &str) -> Result<Left, Quit> {
+        let find = |shell: &Shell| running_here(&shell.sessions, claude_session_id).map(|s| s.id);
+        loop {
+            self.refresh()?;
+            if find(self).is_none() {
+                println!("连接断开过，还不知道继续的结果。会话出现就自动打开，最多等 30 秒…");
+            }
+            let give_up_at = Instant::now() + TAKE_OVER_WAIT;
+            self.wait_until_or(Some(give_up_at), |shell, _| !shell.connected || find(shell).is_some())?;
+            if !self.connected {
+                continue;
+            }
+            let found = find(self);
+            tracing::info!(claude_session_id, id = found, "looked for the session after a lost answer");
+            return match found {
+                Some(id) => self.open(Request::Attach(id)),
+                None => Ok(Left::Ended(TAKE_OVER_UNANSWERED.into())),
+            };
         }
     }
 
@@ -515,8 +653,8 @@ fn announce_failure(state: &ConnState) -> Result<(), Quit> {
 }
 
 /// Opens the session that already runs this conversation, if there is one.
-fn resume_request(item: &HistoryItem) -> Request {
-    match item.active_session {
+fn resume_request(item: &HistoryItem, sessions: &[SessionInfo]) -> Request {
+    match session_of(item, sessions) {
         Some(id) => Request::Attach(id),
         None => {
             Request::Create { kind: SessionKind::Claude, cwd: item.cwd.clone(), resume: Some(item.claude_session_id.clone()) }
@@ -524,28 +662,53 @@ fn resume_request(item: &HistoryItem) -> Request {
     }
 }
 
-fn render_list(sessions: &[SessionInfo], history: &[HistoryItem], home: &str) -> String {
+/// `supported`: the host lists sessions that run elsewhere, and does not
+/// resume them a second time.
+fn render_list(
+    sessions: &[SessionInfo],
+    external: &[ExternalSession],
+    history: &[HistoryItem],
+    home: &str,
+    supported: bool,
+) -> String {
     let mut out = String::from("会话：\n");
     if sessions.is_empty() {
         out.push_str("  （还没有会话）\n");
     }
-    for s in sessions {
-        let kind = kind_name(s.kind);
-        let state = if s.state == SessionState::Running { "运行中" } else { "已结束，输入编号恢复" };
-        out.push_str(&format!("  {}) [{kind}] {}  {}  ({state})\n", s.id, plain(&s.title), plain(&shorten(&s.cwd, home))));
+    let (running, finished): (Vec<_>, Vec<_>) = sessions.iter().partition(|s| s.state == SessionState::Running);
+    let row = |s: &SessionInfo, state: &str| {
+        format!("  {}) [{}] {}  {}  ({state})\n", s.id, kind_name(s.kind), plain(&s.title), plain(&shorten(&s.cwd, home)))
+    };
+    out.extend(running.into_iter().map(|s| row(s, "运行中")));
+    if !external.is_empty() {
+        out.push_str("其他位置运行中（不是在 sshr 里打开的 Claude 会话，输入编号看进度，也可以在那里选择继续）：\n");
     }
+    for (i, s) in external.iter().enumerate() {
+        out.push_str(&format!("  x{}) {}  {}\n", i + 1, plain(&s.title), plain(&external_detail(s, external, home))));
+    }
+    if !finished.is_empty() {
+        out.push_str("已结束：\n");
+    }
+    out.extend(finished.into_iter().map(|s| row(s, "已结束，输入编号恢复")));
     if !history.is_empty() {
-        out.push_str("Claude 历史会话（还在别的终端里运行的，请先在那边关掉再恢复）：\n");
+        out.push_str(if supported {
+            "Claude 历史会话（输入编号恢复；正在别处运行的列在“其他位置运行中”，到那里继续）：\n"
+        } else {
+            "Claude 历史会话（还在别的终端里运行的，请先在那边关掉再恢复）：\n"
+        });
     }
     for (i, item) in history.iter().take(HISTORY_SHOWN).enumerate() {
-        out.push_str(&format!("  h{}) {}  {}\n", i + 1, plain(&item.title), plain(&shorten(&item.cwd, home))));
+        let state = if session_of(item, sessions).is_some() { "  (运行中，输入编号直接进入)" } else { "" };
+        out.push_str(&format!("  h{}) {}  {}{state}\n", i + 1, plain(&item.title), plain(&shorten(&item.cwd, home))));
     }
     out.push_str("n) 新建 Claude 会话  s) 新建终端  d <编号>) 关闭会话  r) 刷新  q) 退出\n请选择：");
     out
 }
 
-/// `line` as typed below the list, which has `history` numbered entries.
-fn parse_choice(line: &str, sessions: &[SessionInfo], history: usize) -> Option<Choice> {
+/// `line` as typed below the list, which has `external` and `history`
+/// numbered entries.
+fn parse_choice(line: &str, sessions: &[SessionInfo], external: usize, history: usize) -> Option<Choice> {
+    let index = |text: &str, count: usize| text.parse::<usize>().ok().filter(|n| (1..=count).contains(n)).map(|n| n - 1);
     let session = |text: &str| text.trim().parse().ok().filter(|id| sessions.iter().any(|s| s.id == *id));
     match line {
         "" | "r" => Some(Choice::Refresh),
@@ -556,8 +719,11 @@ fn parse_choice(line: &str, sessions: &[SessionInfo], history: usize) -> Option<
             if let Some(rest) = line.strip_prefix('d') {
                 return session(rest).map(Choice::Close);
             }
+            if let Some(rest) = line.strip_prefix('x') {
+                return index(rest, external).map(Choice::Watch);
+            }
             if let Some(rest) = line.strip_prefix('h') {
-                return rest.parse::<usize>().ok().filter(|n| (1..=history).contains(n)).map(|n| Choice::Resume(n - 1));
+                return index(rest, history).map(Choice::Resume);
             }
             session(line).map(Choice::Open)
         }
@@ -586,23 +752,40 @@ mod tests {
     #[test]
     fn choices() {
         let sessions = [session(3, SessionState::Running), session(12, SessionState::Lost)];
-        let parse = |line: &str| parse_choice(line, &sessions, 2);
+        let parse = |line: &str| parse_choice(line, &sessions, 1, 2);
         assert_eq!(parse("3"), Some(Choice::Open(3)));
         assert_eq!(parse("d 12"), Some(Choice::Close(12)));
         assert_eq!(parse("d12"), Some(Choice::Close(12)));
         assert_eq!(parse("h2"), Some(Choice::Resume(1)));
+        assert_eq!(parse("x1"), Some(Choice::Watch(0)));
         assert_eq!((parse("n"), parse("s"), parse("q")), (Some(Choice::NewClaude), Some(Choice::NewShell), Some(Choice::Quit)));
-        for bad in ["4", "h0", "h3", "d", "d 9", "x"] {
+        for bad in ["4", "h0", "h3", "d", "d 9", "x", "x0", "x2"] {
             assert_eq!(parse(bad), None, "{bad}");
         }
     }
 
     #[test]
     fn list_shows_state_and_short_paths() {
-        let text = render_list(&[session(3, SessionState::Running), session(4, SessionState::Exited { code: 0 })], &[], "/Users/me");
+        let text = render_list(&[session(3, SessionState::Running), session(4, SessionState::Exited { code: 0 })], &[], &[], "/Users/me", true);
         assert!(text.contains("3) [终端] shell · demo  ~/demo  (运行中)"), "{text}");
         assert!(text.contains("(已结束，输入编号恢复)"), "{text}");
         let odd = SessionInfo { cwd: "/tmp/a\x1b[2Jb".into(), ..session(5, SessionState::Running) };
-        assert!(!render_list(&[odd], &[], "").contains('\x1b'));
+        assert!(!render_list(&[odd], &[], &[], "", true).contains('\x1b'));
+    }
+
+    #[test]
+    fn history_tells_what_is_running() {
+        let item = |title: &str, active_session| HistoryItem {
+            claude_session_id: title.into(),
+            cwd: "/src".into(),
+            title: title.into(),
+            updated_at: 0,
+            active_session,
+        };
+        let history = [item("一", Some(3)), item("二", None)];
+        let text = render_list(&[session(3, SessionState::Running)], &[], &history, "", true);
+        assert!(text.contains("h1) 一  /src  (运行中，输入编号直接进入)\n") && text.contains("h2) 二  /src\n"), "{text}");
+        assert!(text.contains("其他位置运行中") && !text.contains("先在那边关掉"), "{text}");
+        assert!(render_list(&[], &[], &history, "", false).contains("先在那边关掉"), "an old host does not check");
     }
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
-use russh::server::{self, Auth as Decision, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
+use russh::server::{self, Auth as Decision, ChannelOpenHandle, Handle, Msg, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
 use sshr_mobile_core::{Auth, Config, ErrorCode, SessionInfo, SessionKind, SessionState};
 use sshr_proto::host_command::{mac_command, TERM_BRIDGE};
@@ -35,6 +35,7 @@ pub type Script = Box<dyn Fn(&Host, &TermMessage) -> Option<Vec<TermMessage>> + 
 
 pub struct Host {
     pub mode: Mutex<Mode>,
+    pub version: Mutex<String>,
     key: PrivateKey,
     script: Script,
     /// Public keys that may log in.
@@ -44,6 +45,21 @@ pub struct Host {
     pub sessions: Mutex<Vec<SessionInfo>>,
     /// Requests received, without pings.
     pub requests: Mutex<Vec<TermMessage>>,
+    /// Clients that have started the remote command.
+    clients: Mutex<Vec<(Handle, ChannelId)>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Host {
+    /// Sends a message to all clients. Not for scripts, which run where
+    /// nothing may block.
+    pub fn push(&self, msg: &TermMessage) {
+        let (frame, clients) = (encode_frame(msg).unwrap(), self.clients.lock().unwrap().clone());
+        for (client, channel) in clients {
+            // Fails for those that are gone.
+            let _ = self.runtime.block_on(client.data(channel, frame.clone()));
+        }
+    }
 }
 
 pub fn session(id: u64, state: SessionState) -> SessionInfo {
@@ -89,7 +105,7 @@ impl Connection {
         match msg {
             TermMessage::Hello(_) => vec![TermMessage::HelloAck(TermHelloAck {
                 proto_version: 1,
-                host_version: "9.9".into(),
+                host_version: self.host.version.lock().unwrap().clone(),
                 home_dir: "/Users/me".into(),
                 user: "me".into(),
             })],
@@ -160,6 +176,7 @@ impl server::Handler for Connection {
         assert_eq!(String::from_utf8_lossy(command), mac_command(TERM_BRIDGE));
         session.channel_success(channel)?;
         let mode = *self.host.mode.lock().unwrap();
+        self.host.clients.lock().unwrap().push((session.handle(), channel));
         match mode {
             Mode::Service => session.data(channel, [b"Last login: today\n", &TermMessage::MAGIC[..]].concat())?,
             Mode::Desktop => session.data(channel, Message::MAGIC.to_vec())?,
@@ -203,20 +220,23 @@ impl Fake {
 
     pub fn with_script(mode: Mode, script: Script) -> Fake {
         let key = PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let host = Arc::new(Host {
             mode: Mutex::new(mode),
+            version: Mutex::new("9.9".into()),
             key: key.clone(),
             script,
             authorized: Mutex::default(),
             passwords: Mutex::default(),
             sessions: Mutex::new(vec![session(1, SessionState::Running), session(2, SessionState::Exited { code: 0 })]),
             requests: Mutex::default(),
+            clients: Mutex::default(),
+            runtime: runtime.handle().clone(),
         });
         let mut config = server::Config::default();
         config.keys = vec![key];
         config.auth_rejection_time = Duration::from_millis(10);
         let config = Arc::new(config);
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let socket = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0))).unwrap();
         let proxy = Proxy::start(socket.local_addr().unwrap().to_string());
         let accept_host = host.clone();

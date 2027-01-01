@@ -9,13 +9,16 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use sshr_proto::crossbeam_channel::{self, Receiver, Sender};
 use sshr_proto::term::SessionKind;
 
 /// How long a session's processes get to finish after SIGHUP.
 const HANGUP_GRACE: Duration = Duration::from_secs(3);
+
+/// How long the user's shell may take to start and run `claude --version`.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Input accepted but not yet read by the program.
 const MAX_QUEUED_INPUT: usize = 1024 * 1024;
@@ -32,21 +35,49 @@ pub enum ClaudeStart<'a> {
     Resume(&'a str),
 }
 
-/// Arguments for the user's shell. Both kinds run it as an interactive login
-/// shell, so PATH, aliases and proxy settings match the user's terminal.
+/// Arguments for the user's shell.
 fn shell_args(claude: Option<ClaudeStart>) -> Vec<String> {
-    let command = match claude {
-        None => return vec!["-l".into()],
-        Some(ClaudeStart::New(id)) => format!("claude --session-id {id}"),
-        Some(ClaudeStart::Resume(id)) => format!("claude --resume {id}"),
-    };
-    ["-l", "-i", "-c"].into_iter().map(String::from).chain([command]).collect()
+    match claude {
+        None => vec!["-l".into()],
+        Some(ClaudeStart::New(id)) => run_args(format!("claude --session-id {id}")),
+        Some(ClaudeStart::Resume(id)) => run_args(format!("claude --resume {id}")),
+    }
 }
 
-fn command(cwd: &Path, claude: Option<ClaudeStart>) -> CommandBuilder {
+/// Runs a command line in an interactive login shell, so PATH, aliases and
+/// proxy settings match the user's terminal.
+fn run_args(line: String) -> Vec<String> {
+    ["-l", "-i", "-c"].into_iter().map(String::from).chain([line]).collect()
+}
+
+/// Whether `claude` runs in a session started in `cwd`. Asks a shell set up
+/// the same way, terminal included, because only that knows the user's PATH.
+/// It is run, as `command -v` is content with an alias for a missing program.
+pub fn claude_runs(cwd: &Path) -> Result<bool> {
+    let pair = native_pty_system().openpty(size(80, 24)).context("open pseudo-terminal")?;
+    let mut output = pair.master.try_clone_reader().context("clone terminal reader")?;
+    let mut child = pair.slave.spawn_command(command(cwd, run_args("claude --version".into()))).context("start the shell")?;
+    drop(pair.slave);
+    // A full terminal would block the shell.
+    thread::spawn(move || io::copy(&mut output, &mut io::sink()));
+    let deadline = Instant::now() + LOOKUP_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().context("wait for the shell")? {
+            return Ok(status.success());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("the shell did not answer in time");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn command(cwd: &Path, args: Vec<String>) -> CommandBuilder {
     let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
     let mut cmd = CommandBuilder::new(shell);
-    cmd.args(shell_args(claude));
+    cmd.args(args);
     cmd.cwd(cwd);
     cmd.env("PWD", cwd);
     cmd.env("TERM", "xterm-256color");
@@ -75,7 +106,7 @@ pub struct PtyOutput {
 impl Pty {
     pub fn spawn(kind: SessionKind, cwd: &Path, claude: Option<ClaudeStart>, cols: u16, rows: u16) -> Result<(Pty, PtyOutput)> {
         let pair = native_pty_system().openpty(size(cols, rows)).context("open pseudo-terminal")?;
-        let child = pair.slave.spawn_command(command(cwd, claude)).context("start the shell")?;
+        let child = pair.slave.spawn_command(command(cwd, shell_args(claude))).context("start the shell")?;
         let leader = child.process_id().and_then(|pid| pid.try_into().ok()).context("child has no pid")?;
         let reader = pair.master.try_clone_reader().context("clone terminal reader")?;
         let writer = clone_master(pair.master.as_raw_fd().context("terminal has no descriptor")?)?;
@@ -121,13 +152,20 @@ impl Pty {
     }
 
     /// Ends the session's programs in the background, by force if they
-    /// ignore the hangup.
-    pub fn terminate(self) {
+    /// ignore the hangup. Returns their process groups.
+    pub fn terminate(self) -> Vec<libc::pid_t> {
         let groups = self.hang_up();
+        let ending = groups.clone();
         thread::spawn(move || {
             end_groups(groups);
             drop(self);
         });
+        ending
+    }
+
+    /// The shell, which leads the terminal session of everything it runs.
+    pub fn leader(&self) -> libc::pid_t {
+        self.leader
     }
 }
 
@@ -149,7 +187,7 @@ pub fn end_groups(mut groups: Vec<libc::pid_t>) {
     signal(&groups, libc::SIGKILL);
 }
 
-fn group_exists(pgid: libc::pid_t) -> bool {
+pub fn group_exists(pgid: libc::pid_t) -> bool {
     // SAFETY: signal 0 only checks for existence.
     unsafe { libc::killpg(pgid, 0) == 0 }
 }

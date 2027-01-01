@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sshr_mobile_core::{Client, ConnectionState, ErrorCode, HistoryItem, Listener, SessionInfo};
+use sshr_mobile_core::{
+    Client, ConnectionState, ErrorCode, ExternalInfo, HistoryItem, Listener, ProgressUpdate, SessionInfo,
+};
 
 pub const WAIT: Duration = Duration::from_secs(20);
 
@@ -21,6 +23,9 @@ pub enum Event {
     State(ConnectionState),
     Sessions(Vec<SessionInfo>),
     History(Vec<HistoryItem>),
+    External(Vec<ExternalInfo>),
+    Progress(ProgressUpdate),
+    TakeOverFailed(String, String),
     Dirs(Vec<String>, Option<String>, Vec<String>),
     Opened(SessionInfo),
     Snapshot(u64, String),
@@ -68,6 +73,15 @@ impl Listener for Recorder {
     }
     fn on_history(&self, items: Vec<HistoryItem>) {
         self.record(Event::History(items));
+    }
+    fn on_external(&self, sessions: Vec<ExternalInfo>) {
+        self.record(Event::External(sessions));
+    }
+    fn on_progress(&self, update: ProgressUpdate) {
+        self.record(Event::Progress(update));
+    }
+    fn on_take_over_failed(&self, claude_session_id: String, message: String) {
+        self.record(Event::TakeOverFailed(claude_session_id, message));
     }
     fn on_dirs(&self, recent: Vec<String>, path: Option<String>, entries: Vec<String>) {
         self.record(Event::Dirs(recent, path, entries));

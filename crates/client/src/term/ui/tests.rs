@@ -6,11 +6,14 @@ use sshr_proto::term::TermHelloAck;
 
 use super::*;
 
+mod elsewhere;
 mod live;
 
 struct Window {
     ctx: egui::Context,
     ui: TermUi,
+    /// The last frame asked for another one at once.
+    repaint_now: bool,
 }
 
 impl Window {
@@ -18,7 +21,7 @@ impl Window {
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
         crate::theme::apply(&ctx);
-        let mut window = Window { ctx, ui: TermUi::new(13) };
+        let mut window = Window { ctx, ui: TermUi::new(13), repaint_now: false };
         window.frame(Vec::new());
         window
     }
@@ -37,7 +40,11 @@ impl Window {
     }
 
     fn connect(&mut self) {
-        let ack = TermHelloAck { proto_version: 1, host_version: "x".into(), home_dir: "/Users/me".into(), user: "me".into() };
+        self.connect_to("x");
+    }
+
+    fn connect_to(&mut self, host_version: &str) {
+        let ack = TermHelloAck { proto_version: 1, host_version: host_version.into(), home_dir: "/Users/me".into(), user: "me".into() };
         self.ui.on_event(TermEvent::State(ConnState::Connected(ack)));
     }
 
@@ -50,12 +57,52 @@ impl Window {
     }
 
     fn frame(&mut self, events: Vec<Event>) {
+        self.draw(events);
+    }
+
+    /// Draws without input until the picture stays the same.
+    fn settle(&mut self) -> Vec<(String, Rect)> {
+        for _ in 0..50 {
+            let drawn = self.draw(Vec::new());
+            if !self.repaint_now {
+                return drawn;
+            }
+        }
+        panic!("the picture never settles");
+    }
+
+    /// Runs one frame and returns the texts drawn in it with their places.
+    fn draw(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
         let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, 760.0)));
         let ui = &mut self.ui;
         let input = RawInput { screen_rect, events, focused: true, ..RawInput::default() };
         let mut output = self.ctx.run_ui(input, |root| ui.show(root));
         // Nothing is drawn, and egui insists that textures are handled.
         output.textures_delta.clear();
+        self.repaint_now = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero();
+        let visible = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => {
+                let place = text.galley.rect.translate(text.pos.to_vec2());
+                place.intersects(clipped.clip_rect).then(|| (text.galley.text().to_string(), place))
+            }
+            _ => None,
+        });
+        visible.collect()
+    }
+
+    /// Everything drawn, as one text.
+    fn drawn(&mut self) -> String {
+        self.settle().into_iter().map(|(text, _)| text + "\n").collect()
+    }
+
+    /// Clicks the first drawn text that contains `text`.
+    #[track_caller]
+    fn click(&mut self, text: &str) {
+        let drawn = self.settle();
+        let pos = drawn.iter().find(|(t, _)| t.contains(text)).unwrap_or_else(|| panic!("no {text:?} in {drawn:?}")).1.center();
+        let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        self.frame(vec![Event::PointerMoved(pos), button(true)]);
+        self.frame(vec![button(false)]);
     }
 
     /// Presses a key and returns the bytes sent to the session.
@@ -76,6 +123,11 @@ impl Window {
     fn sent(&mut self) -> Vec<TermMessage> {
         let actions = self.ui.take_actions().into_iter();
         actions.filter_map(|a| if let UiAction::Send(msg) = a { Some(msg) } else { None }).collect()
+    }
+
+    /// Like `sent`, without the history that is fetched when a session starts.
+    fn requests(&mut self) -> Vec<TermMessage> {
+        self.sent().into_iter().filter(|msg| *msg != TermMessage::ListHistory).collect()
     }
 
     fn text(&self) -> String {
@@ -269,7 +321,7 @@ fn switching_sessions_changes_the_subscription() {
     window.message(TermMessage::SessionChanged(session(2, SessionState::Running)));
     window.ui.open(2);
     let (cols, rows) = window.ui.size;
-    assert_eq!(window.sent(), [TermMessage::Detach { id: 1 }, TermMessage::Attach { id: 2, cols, rows }]);
+    assert_eq!(window.requests(), [TermMessage::Detach { id: 1 }, TermMessage::Attach { id: 2, cols, rows }]);
     // A late message of the old session changes nothing.
     window.message(TermMessage::Output { id: 1, data: b"old".to_vec() });
     assert_eq!(window.text(), "");
@@ -288,7 +340,7 @@ fn a_lost_session_is_restarted_at_this_windows_size() {
     window.frame(Vec::new());
     window.message(TermMessage::Created(session(3, SessionState::Running)));
     let (cols, rows) = window.ui.size;
-    assert_eq!(window.sent(), [TermMessage::Resize { id: 3, cols, rows }]);
+    assert_eq!(window.requests(), [TermMessage::Resize { id: 3, cols, rows }]);
 }
 
 #[test]
@@ -327,7 +379,7 @@ fn a_lost_session_restarted_elsewhere_is_followed_again() {
         window.sent();
         window.message(TermMessage::SessionChanged(session(1, SessionState::Running)));
         let (cols, rows) = window.ui.size;
-        assert_eq!(window.sent(), [TermMessage::Attach { id: 1, cols, rows }], "{ended:?}");
+        assert_eq!(window.requests(), [TermMessage::Attach { id: 1, cols, rows }], "{ended:?}");
         window.message(TermMessage::SessionChanged(session(1, SessionState::Running)));
         assert_eq!(window.sent(), []);
         window.message(TermMessage::Snapshot { id: 1, data: b"new".to_vec() });
@@ -356,7 +408,7 @@ fn a_restart_is_followed_once_whoever_wins() {
         window.ui.restart(1);
         window.sent();
         window.message(TermMessage::SessionChanged(session(1, SessionState::Running)));
-        assert_eq!(window.sent(), []);
+        assert_eq!(window.requests(), []);
     };
     let (cols, rows) = window.ui.size;
     lose_and_restart(&mut window);
@@ -432,7 +484,7 @@ fn a_refused_attach_does_not_end_the_restart() {
     window.message(TermMessage::Error { code: ErrorCode::InvalidRequest, message: "no picture".into() });
     assert!(window.ui.creating);
     window.message(TermMessage::SessionChanged(session(1, SessionState::Running)));
-    assert_eq!(window.sent(), []);
+    assert_eq!(window.requests(), []);
     window.message(TermMessage::Created(session(1, SessionState::Running)));
     let (cols, rows) = window.ui.size;
     assert_eq!(window.sent(), [TermMessage::Resize { id: 1, cols, rows }]);
@@ -455,7 +507,7 @@ fn nothing_is_attached_before_the_list_arrives() {
     window.connect();
     window.sent();
     window.message(TermMessage::SessionChanged(session(2, SessionState::Running)));
-    assert_eq!(window.sent(), []);
+    assert_eq!(window.requests(), []);
     // The last picture of a session that has ended is wanted as well.
     let ended = session(1, SessionState::Exited { code: 0 });
     window.message(TermMessage::Sessions(vec![ended, session(2, SessionState::Running)]));

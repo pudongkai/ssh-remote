@@ -28,6 +28,8 @@ final class HostController: ObservableObject {
     @Published private(set) var home = ""
     @Published private(set) var sessions: [SessionInfo] = []
     @Published private(set) var history: [HistoryItem] = []
+    /// Claude sessions that run elsewhere on the host.
+    @Published private(set) var external: [ExternalInfo] = []
     /// Fingerprint of a host seen for the first time, which the user is asked about.
     @Published private(set) var unknownHostKey: String?
 
@@ -38,10 +40,17 @@ final class HostController: ObservableObject {
 
     /// The session on screen.
     @Published private(set) var open: OpenSession?
+    /// The session elsewhere whose progress is on screen. Never together with `open`.
+    @Published private(set) var watched: WatchedSession?
+    /// The Claude session whose process elsewhere is being ended to continue it
+    /// here. Survives a lost connection: the library tells later how it went.
+    @Published private(set) var continuing: String?
     /// The input box of the session on screen.
     @Published private(set) var draft = ""
     /// Last problem the host reported.
     @Published private(set) var error: String?
+    /// Something that worked, but is not on screen.
+    @Published private(set) var news: String?
     /// Why text is back in the input box.
     @Published private(set) var notice: String?
     /// Text whose session is gone, so that there is no input box to return it to.
@@ -53,6 +62,8 @@ final class HostController: ObservableObject {
     private var openFirst: UInt64?
     private var answerHostKey: ((Bool) -> Void)?
     private var closed = false
+    /// The current connection reported its sessions.
+    private var listed = false
     private var size = HostController.defaultSize
     private var recovered: Set<UInt64>
     private var cancelConfirm: (() -> Void)?
@@ -80,6 +91,12 @@ final class HostController: ObservableObject {
 
     func session(_ id: UInt64) -> SessionInfo? { sessions.first { $0.id == id } }
 
+    /// The running session that holds this past conversation. The list of
+    /// sessions is newer than the history.
+    func sessionOf(_ item: HistoryItem) -> UInt64? {
+        item.activeSession.flatMap { session($0)?.running == true ? $0 : nil }
+    }
+
     func connect() {
         connection = .connecting
         client.connect()
@@ -97,6 +114,7 @@ final class HostController: ObservableObject {
     func close() {
         let old = open?.id
         closeSession()
+        watched = nil
         closed = true
         let unconfirmed = client.disconnect()
         unconfirmed.forEach { drafts.putBack($0.id, $0.text, sent: true) }
@@ -141,7 +159,55 @@ final class HostController: ObservableObject {
         start { client.create(kind: kind, cwd: directory, resume: resume, cols: UInt16(size.cols), rows: UInt16(size.rows)) }
     }
 
-    func restart(_ id: UInt64) { start { client.restart(id: id) } }
+    /// Continues a past session, or shows it if it is running elsewhere by now.
+    func resume(_ item: HistoryItem) {
+        if watchIfElsewhere(item.claudeSessionId) { return }
+        stopContinuing(item.claudeSessionId)
+        create(.claude, item.cwd, resume: item.claudeSessionId)
+    }
+
+    func restart(_ id: UInt64) {
+        let claudeSessionId = session(id)?.claudeSessionId
+        if watchIfElsewhere(claudeSessionId) { return }
+        stopContinuing(claudeSessionId)
+        start { client.restart(id: id) }
+    }
+
+    /// The user starts the session again instead of waiting for it to be continued.
+    private func stopContinuing(_ claudeSessionId: String?) {
+        if connected && continuing == claudeSessionId { continuing = nil }
+    }
+
+    private func watchIfElsewhere(_ claudeSessionId: String?) -> Bool {
+        guard let elsewhere = external.first(where: { $0.session.claudeSessionId == claudeSessionId }) else { return false }
+        watch(elsewhere)
+        return true
+    }
+
+    /// Shows the progress of a session elsewhere.
+    func watch(_ info: ExternalInfo) {
+        closeSession()
+        error = nil
+        watched = WatchedSession(info)
+        // Without a connection the library asks as soon as there is one.
+        _ = client.openProgress(process: info.session.process)
+    }
+
+    func stopWatching() {
+        if watched == nil { return }
+        watched = nil
+        _ = client.closeProgress()
+    }
+
+    /// Ends the process on screen, to which the user agreed, and continues its session here.
+    func takeOver() {
+        guard let session = watched?.info.session, continuing == nil, !creating else { return }
+        request {
+            client.takeOver(
+                claudeSessionId: session.claudeSessionId, process: session.process, cols: UInt16(size.cols), rows: UInt16(size.rows))
+        }
+        if error == nil { continuing = session.claudeSessionId }
+    }
 
     /// Pressing the button twice must not start two sessions.
     private func start(_ send: () -> Bool) {
@@ -204,6 +270,7 @@ final class HostController: ObservableObject {
     func press(_ key: QuickKey) { open?.terminal.press(key) }
 
     func dismissError() { error = nil }
+    func dismissNews() { news = nil }
     func dismissNotice() { notice = nil }
     func dismissHomeless() { homeless = nil }
 
@@ -216,8 +283,10 @@ final class HostController: ObservableObject {
     }
 
     private func show(_ id: UInt64, subscribed: TermSize?) {
+        stopWatching()
         if open?.id != id { closeSession() } else { open?.close() }
         error = nil
+        news = nil
         draft = drafts.get(id)
         if recovered.remove(id) != nil && !draft.isEmpty {
             notice = "上次的内容可能没有送到，已放回输入框。请对照画面确认，再决定要不要重发。"
@@ -235,6 +304,7 @@ final class HostController: ObservableObject {
 
     func onState(_ state: ConnectionState) {
         connection = state
+        listed = false
         creating = false
         cancelConfirm?()
         open?.onDisconnected()
@@ -249,7 +319,11 @@ final class HostController: ObservableObject {
     func onSessions(_ new: [SessionInfo]) {
         let before = Dictionary(sessions.map { ($0.id, $0) }) { $1 }
         sessions = new
-        if new.contains(where: { !$0.running && before[$0.id]?.running == true }) { _ = client.listHistory() }
+        let ended = new.contains { !$0.running && before[$0.id]?.running == true }
+        // The history marks the conversations that are running.
+        let started = listed && new.contains { $0.running && $0.kind == .claude && before[$0.id]?.running != true }
+        listed = true
+        if ended || started { _ = client.listHistory() }
         if let open { followOpen(open, before[open.id]) }
         drafts.keepOnly(Set(new.map(\.id))).forEach(keepHomeless)
         if let id = openFirst, session(id) != nil, open == nil { openSession(id) }
@@ -277,15 +351,46 @@ final class HostController: ObservableObject {
         history = items.filter { seen.insert($0.claudeSessionId).inserted }
     }
 
+    func onExternal(_ new: [ExternalInfo]) {
+        let ended = external.contains { old in !new.contains { $0.session.process == old.session.process } }
+        external = new
+        watched?.onListed(new)
+        // What ended belongs to the past sessions now.
+        if ended { _ = client.listHistory() }
+    }
+
+    func onProgress(_ update: ProgressUpdate) { watched?.onProgress(update) }
+
+    func onTakeOverFailed(_ claudeSessionId: String, _ message: String) {
+        if continuing == claudeSessionId { continuing = nil }
+        error = message
+    }
+
     func onDirs(_ new: Directories) {
         directories = new
         choosingError = nil
     }
 
     func onOpened(_ session: SessionInfo) {
+        let continued = continuing != nil && continuing == session.claudeSessionId
+        if continued { continuing = nil }
+        if continued && !stillWaitsFor(session) {
+            _ = client.detach(id: session.id)
+            news = "“\(session.title)”已经在 sshr 里继续，可以从会话列表里打开。"
+            return
+        }
         choosing = false
         creating = false
         show(session.id, subscribed: session.size)
+    }
+
+    /// Whether the user has not gone to something else since continuing this
+    /// session. What is typed there must not end up in this one.
+    private func stillWaitsFor(_ session: SessionInfo) -> Bool {
+        if choosing || creating { return false }
+        if let open { return open.id == session.id }
+        guard let watched else { return true }
+        return watched.info.session.claudeSessionId == session.claudeSessionId
     }
 
     func onSnapshot(_ id: UInt64, _ data: Data) {
@@ -354,6 +459,9 @@ private final class Reports: Listener, @unchecked Sendable {
     func onState(state: ConnectionState) { report { $0.onState(state) } }
     func onSessions(sessions: [SessionInfo]) { report { $0.onSessions(sessions) } }
     func onHistory(items: [HistoryItem]) { report { $0.onHistory(items) } }
+    func onExternal(sessions: [ExternalInfo]) { report { $0.onExternal(sessions) } }
+    func onProgress(update: ProgressUpdate) { report { $0.onProgress(update) } }
+    func onTakeOverFailed(claudeSessionId: String, message: String) { report { $0.onTakeOverFailed(claudeSessionId, message) } }
     func onDirs(recent: [String], path: String?, entries: [String]) {
         report { $0.onDirs(Directories(recent: recent, path: path, entries: entries)) }
     }

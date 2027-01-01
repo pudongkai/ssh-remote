@@ -1,6 +1,10 @@
 //! Against a real host: `SSHR_TEST_SSH_TARGET=me@localhost cargo test -p
 //! sshr-client live -- --ignored`. The host needs the session service, and
 //! ssh has to log in without asking. Only sessions started here are touched.
+//!
+//! The test of sessions elsewhere brings its own service and home directory:
+//! `SSHR_TEST_BIN=$PWD/target/debug/sshr cargo test -p sshr-client live --
+//! --ignored`.
 
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -9,7 +13,7 @@ use crossbeam_channel::{unbounded, Receiver};
 use sshr_proto::term::{ClientKind, TermHello};
 
 use super::*;
-use crate::term::conn::TermClient;
+use crate::term::conn::{Connect, TermClient};
 use crate::term::window::connector;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -23,12 +27,16 @@ struct Live {
 impl Live {
     fn connect() -> Option<Live> {
         let target = std::env::var("SSHR_TEST_SSH_TARGET").ok()?;
+        Some(Live::with(connector(&target, None, Default::default())))
+    }
+
+    fn with(connect: Connect) -> Live {
         let (tx, events) = unbounded();
         let sink = Box::new(move |event| drop(tx.send(event)));
-        let client = TermClient::start(connector(&target, None, Default::default()), TermHello::new("test", ClientKind::Desktop), sink);
+        let client = TermClient::start(connect, TermHello::new("test", ClientKind::Desktop), sink);
         let mut live = Live { window: Window::open(), client, events };
         live.wait("connected", WAIT, |ui| ui.connected());
-        Some(live)
+        live
     }
 
     fn step(&mut self, input: Vec<Event>) {
@@ -54,6 +62,24 @@ impl Live {
     #[track_caller]
     fn wait_text(&mut self, text: &str) {
         self.wait(text, WAIT, |ui| ui.shown.as_ref().is_some_and(|s| s.live && s.view.text().contains(text)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[track_caller]
+    fn wait_drawn(&mut self, text: &str) {
+        let deadline = Instant::now() + WAIT;
+        while !self.window.drawn().contains(text) {
+            assert!(Instant::now() < deadline, "no {text:?} in:\n{}", self.window.drawn());
+            self.step(Vec::new());
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[track_caller]
+    fn click(&mut self, text: &str) {
+        self.window.click(text);
+        self.step(Vec::new());
     }
 
     fn type_line(&mut self, text: &str) {
@@ -99,4 +125,48 @@ fn live_shell_survives_a_dead_and_a_frozen_connection() {
     live.wait_text("again-2");
     live.window.ui.send(TermMessage::Close { id });
     live.wait("closed session", WAIT, |ui| ui.shown.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[path = "../../../../tests/common/elsewhere.rs"]
+mod elsewhere;
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs SSHR_TEST_BIN"]
+fn live_session_elsewhere_is_watched_and_continued() {
+    use elsewhere::fake_claude::{FakeClaude, OnTerm};
+    use sshr_proto::test_support::KillOnDrop;
+
+    use crate::remote::{RemoteProcess, TransportCommand};
+
+    let Ok(bin) = std::env::var("SSHR_TEST_BIN") else { return };
+    let id = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("s/term.sock");
+    elsewhere::install_claude(home.path());
+    let demo = home.path().join("demo");
+    std::fs::create_dir(&demo).unwrap();
+    let talk = elsewhere::Conversation::start(home.path(), id, &demo, "登录页点提交后没有反应，帮我看看");
+    let mut claude = FakeClaude::start(home.path(), id, &demo, OnTerm::Exit);
+    let mut service = Command::new(&bin);
+    service.args(["host", "sessiond"]).env("HOME", home.path()).env("SHELL", "/bin/zsh").env("SSHR_TERM_SOCKET", &socket);
+    let _service = KillOnDrop(service.spawn().unwrap());
+    let command = TransportCommand::new(&bin, vec!["host".into(), "term-bridge".into()]);
+    let env = [("HOME".to_string(), home.path().into()), ("SSHR_TERM_SOCKET".to_string(), socket.into())];
+    let mut live = Live::with(Box::new(move || RemoteProcess::spawn_quiet(&command, &env)));
+
+    live.wait("session elsewhere", WAIT, |ui| !ui.elsewhere.sessions().is_empty());
+    live.click("登录页点提交后");
+    live.wait_drawn("只读进度");
+    live.wait_drawn("没有反应，帮我看看");
+    talk.use_tool("Bash", serde_json::json!({"command": "rg -n onSubmit src/login"}));
+    talk.answer("找到了：提交按钮的处理函数没有绑定。我来改。");
+    live.wait_drawn("处理函数没有绑定");
+    live.click("继续会话");
+    live.wait_drawn("会结束那里的 claude");
+    assert!(claude.is_running());
+    live.click("结束那边并继续");
+    live.wait_text(&format!("args=[--resume {id}]"));
+    assert!(!claude.is_running());
 }

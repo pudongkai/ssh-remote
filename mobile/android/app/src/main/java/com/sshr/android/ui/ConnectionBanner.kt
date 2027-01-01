@@ -33,6 +33,9 @@ fun StatusBanners(app: SshrApp, controller: HostController, modifier: Modifier =
     controller.error?.let {
         Banner(it, modifier, isError = true) { TextButton(controller::dismissError) { Text("知道了") } }
     }
+    controller.news?.let {
+        Banner(it, modifier) { TextButton(controller::dismissNews) { Text("知道了") } }
+    }
 }
 
 /** Questions and reports that need an answer, whatever screen of the host is shown. */

@@ -112,6 +112,26 @@ pub enum TermMessage {
     /// H→C: a request failed. The host closes the connection only after
     /// `VersionMismatch`.
     Error { code: ErrorCode, message: String },
+    // The host takes the messages below only if `client::supports_external`
+    // holds for its version, and sends its own only to clients that asked.
+    /// C→H: answered by `ExternalSessions`, which then follows every change
+    /// until the connection ends.
+    WatchExternal,
+    /// C→H: answered by `Progress`, which then follows the process. Replaces
+    /// the process this connection watched before.
+    OpenProgress { process: ExternalProcess },
+    /// C→H: ends `Progress`.
+    CloseProgress,
+    /// C→H: ends `process`, which the user agreed to, then resumes its Claude
+    /// session here and subscribes to it. Answered by `Created`, then
+    /// `Snapshot`, or by `TakeOverFailed`.
+    TakeOver { claude_session_id: String, process: ExternalProcess, cols: u16, rows: u16 },
+    /// H→C: the complete list each time.
+    ExternalSessions(Vec<ExternalSession>),
+    /// H→C: `reset` means that `items` replace everything received before.
+    Progress { process: ExternalProcess, reset: bool, state: ProgressState, items: Vec<ProgressItem> },
+    /// H→C: `message` tells the user why.
+    TakeOverFailed { claude_session_id: String, message: String },
 }
 
 impl WireMessage for TermMessage {
@@ -149,10 +169,23 @@ pub enum ClientKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TermHelloAck {
     pub proto_version: u32,
-    /// Host package version (`CARGO_PKG_VERSION`).
+    /// Host package version and capability tags, see `tagged_version`.
     pub host_version: String,
     pub home_dir: String,
     pub user: String,
+}
+
+/// Capability tag for Claude sessions that run elsewhere. Tags travel in the
+/// version text because older clients only log it, while a new field or
+/// message would break them.
+const EXTERNAL_SESSIONS_TAG: &str = "external-sessions";
+
+impl TermHelloAck {
+    /// `host_version` text of a host that takes the messages from
+    /// `WatchExternal` on, e.g. `1.2.3+external-sessions`.
+    pub fn tagged_version(version: &str) -> String {
+        format!("{version}+{EXTERNAL_SESSIONS_TAG}")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -198,6 +231,72 @@ pub struct HistoryItem {
     /// Running session that already uses this Claude session; clients open
     /// that one instead of resuming it a second time.
     pub active_session: Option<u64>,
+}
+
+/// One process on the host. The start time tells it from a later one with the
+/// same pid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExternalProcess {
+    pub pid: u32,
+    /// Unix seconds.
+    pub started_at: u64,
+}
+
+/// A Claude Code process that was not started by the session service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSession {
+    pub process: ExternalProcess,
+    /// Several processes can use the same one.
+    pub claude_session_id: String,
+    pub title: String,
+    pub cwd: String,
+    /// What started it, in Claude Code's words; `cli` is a terminal.
+    pub app: String,
+    pub status: ExternalStatus,
+    /// Running session of the service that uses the same Claude session.
+    pub active_session: Option<u64>,
+    /// Why `TakeOver` is not possible, for the user; `None` if it is.
+    pub take_over_blocked: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExternalStatus {
+    Busy,
+    Idle,
+    /// Waits for the user to confirm something.
+    Waiting,
+    Unknown,
+}
+
+/// One entry of a conversation as shown to someone who only watches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressItem {
+    /// Unix seconds, 0 if unknown.
+    pub at: u64,
+    pub kind: ProgressKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProgressKind {
+    User,
+    Assistant,
+    /// Name and main argument of a tool call.
+    Tool,
+    /// First line of a failed tool's result.
+    ToolError,
+    Notice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProgressState {
+    Live,
+    /// Nothing has been said yet.
+    NoRecord,
+    /// The conversation is in a format the host does not know.
+    Unreadable,
+    /// The process has ended; nothing more follows.
+    Ended,
 }
 
 /// Kind of `TermMessage::Error`. New variants go at the end.
@@ -302,6 +401,18 @@ mod tests {
             updated_at: 5,
             active_session: Some(3),
         };
+        let process = ExternalProcess { pid: 77, started_at: 1_700_000_000 };
+        let external = ExternalSession {
+            process,
+            claude_session_id: "abc".into(),
+            title: "修一个问题".into(),
+            cwd: "/tmp".into(),
+            app: "cli".into(),
+            status: ExternalStatus::Waiting,
+            active_session: Some(1),
+            take_over_blocked: Some("不能继续".into()),
+        };
+        let item = ProgressItem { at: 1_700_000_001, kind: ProgressKind::Tool, text: "Bash: ls".into() };
         let ack =
             TermHelloAck { proto_version: 1, host_version: "0.4.0".into(), home_dir: "/Users/me".into(), user: "me".into() };
         vec![
@@ -332,6 +443,13 @@ mod tests {
             TermMessage::Ping { seq: 1 },
             TermMessage::Pong { seq: 1 },
             TermMessage::Error { code: ErrorCode::BadDirectory, message: "没有这个目录".into() },
+            TermMessage::WatchExternal,
+            TermMessage::OpenProgress { process },
+            TermMessage::CloseProgress,
+            TermMessage::TakeOver { claude_session_id: "abc".into(), process, cols: 80, rows: 24 },
+            TermMessage::ExternalSessions(vec![external]),
+            TermMessage::Progress { process, reset: true, state: ProgressState::Live, items: vec![item] },
+            TermMessage::TakeOverFailed { claude_session_id: "abc".into(), message: "还没有退出".into() },
         ]
     }
 

@@ -6,6 +6,7 @@ use std::io::Write;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use sshr_proto::term::ExternalSession;
 use sshr_proto::{write_frame, ProtoError, TermMessage};
 
 use super::lock;
@@ -93,6 +94,26 @@ impl Outbox {
         state.lagging.remove(&id);
     }
 
+    /// Queues the list of sessions elsewhere in place of one not sent yet.
+    pub fn push_external(&self, list: Vec<ExternalSession>) {
+        let mut state = lock(&self.state);
+        if !state.closed {
+            state.queue.retain(|msg| !matches!(msg, TermMessage::ExternalSessions(_)));
+            state.queue.push_back(TermMessage::ExternalSessions(list));
+            self.changed.notify_all();
+        }
+    }
+
+    /// Whether the client still has to take earlier progress.
+    pub fn has_progress(&self) -> bool {
+        lock(&self.state).queue.iter().any(is_progress)
+    }
+
+    /// Drops progress the client no longer wants.
+    pub fn forget_progress(&self) {
+        lock(&self.state).queue.retain(|msg| !is_progress(msg));
+    }
+
     /// Ends the writer after what is already queued.
     pub fn close(&self) {
         lock(&self.state).closed = true;
@@ -143,6 +164,10 @@ impl Outbox {
             }
         }
     }
+}
+
+fn is_progress(msg: &TermMessage) -> bool {
+    matches!(msg, TermMessage::Progress { .. })
 }
 
 impl State {
@@ -203,6 +228,24 @@ mod tests {
 
         outbox.push(TermMessage::Pong { seq: 1 });
         assert_eq!(outbox.next(Instant::now() + Duration::from_secs(60)), Next::Send(TermMessage::Pong { seq: 1 }));
+    }
+
+    #[test]
+    fn only_the_newest_list_and_wanted_progress_wait() {
+        use sshr_proto::term::{ExternalProcess, ProgressState};
+        let outbox = Outbox::default();
+        outbox.push_external(Vec::new());
+        outbox.push(TermMessage::Pong { seq: 1 });
+        outbox.push_external(Vec::new());
+        assert!(!outbox.has_progress());
+        let process = ExternalProcess { pid: 1, started_at: 1 };
+        outbox.push(TermMessage::Progress { process, reset: true, state: ProgressState::Live, items: Vec::new() });
+        assert!(outbox.has_progress());
+        outbox.forget_progress();
+        outbox.close();
+        assert_eq!(next(&outbox), Next::Send(TermMessage::Pong { seq: 1 }));
+        assert_eq!(next(&outbox), Next::Send(TermMessage::ExternalSessions(Vec::new())));
+        assert_eq!(next(&outbox), Next::Closed);
     }
 
     #[test]

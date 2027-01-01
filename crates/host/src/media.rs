@@ -441,13 +441,13 @@ mod tests {
         wait_for_frame(&rx, 96, false);
         media.set_video(&platform, Quality::High, 60, &queue);
         wait_for_frame(&rx, 128, false);
-        assert_eq!(platform.hardware.created(), 2, "no further attempt on this connection");
+        assert_eq!(platform.hardware.created(), 3, "one restart, then no further attempt on this connection");
         media.stop();
 
         let (queue, rx) = send_queue();
         let _media = Media::start(&platform, &hello, &displays, &queue).unwrap();
         wait_for_frame(&rx, 96, true);
-        assert_eq!(platform.hardware.created(), 3);
+        assert_eq!(platform.hardware.created(), 4);
     }
 
     /// Takes the time `frame` needs on a link of `kbps` and confirms it.

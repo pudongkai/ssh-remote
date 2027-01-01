@@ -106,6 +106,16 @@ pub fn text_page_luma(width: u32, height: u32, scroll: usize) -> Vec<u8> {
     luma
 }
 
+/// Luma of a picture of noise, which no encoder can compress well.
+pub fn noise_luma(width: u32, height: u32, seed: u64) -> Vec<u8> {
+    let mut state = seed + 1;
+    let mut next = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 56) as u8
+    };
+    (0..width * height).map(|_| next()).collect()
+}
+
 /// A gray frame in main memory with the given luma.
 pub fn gray_frame(width: u32, height: u32, mut luma: Vec<u8>) -> RawFrame {
     luma.resize(yuv420_len(width, height), 128);

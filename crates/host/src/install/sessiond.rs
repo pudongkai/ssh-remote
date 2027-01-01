@@ -2,12 +2,13 @@
 //!
 //! Unlike the host service it starts at login, so sessions can be reached
 //! after a restart without opening the app. Restarting it ends the sessions
-//! it runs, so it is left alone unless the app moved or changed its version.
+//! it runs, so it is left alone unless the app moved or its executable changed.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use sshr_proto::local_ipc::Endpoint;
 use sshr_proto::paths;
 
 use super::macos::{log_hint, remove_stale_socket, render_plist, write_plist, Agent};
@@ -30,7 +31,7 @@ pub fn plist(exe: &Path, service_prefix: &[&str], log_dir: &Path) -> String {
     render_plist(LABEL, exe, &args, log_dir)
 }
 
-/// Sets up and starts the service unless this version already runs.
+/// Sets up and starts the service unless this build already runs.
 pub(super) fn install(exe: &Path, service_prefix: &[&str]) -> Result<()> {
     let home = paths::home_dir().context("home directory")?;
     let log_dir = paths::log_dir().context("log directory")?;
@@ -92,8 +93,14 @@ pub(super) fn count_running_sessions() -> Result<usize> {
     query::running_sessions(&daemon::endpoint()?)
 }
 
-/// Whether the service was started from another path or version than `exe`.
+/// Whether the service was started from another path or build than `exe`.
 pub(super) fn outdated(exe: &Path) -> bool {
-    let Ok(endpoint) = daemon::endpoint() else { return false };
-    fs::read_to_string(daemon::build_stamp_path(&endpoint)).unwrap_or_default() != daemon::build_stamp(exe)
+    daemon::endpoint().is_ok_and(|endpoint| runs_other_build(&endpoint, exe))
+}
+
+/// Whether the service on `endpoint` was started from anything but the file
+/// that is at `exe` now.
+pub fn runs_other_build(endpoint: &Endpoint, exe: &Path) -> bool {
+    let recorded = fs::read_to_string(daemon::build_stamp_path(endpoint)).unwrap_or_default();
+    daemon::build_stamp(exe).map_or(true, |current| current != recorded)
 }
