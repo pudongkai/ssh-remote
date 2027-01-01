@@ -26,6 +26,9 @@ const REREAD_DELAY: Duration = Duration::from_millis(20);
 const TITLE_CHARS: usize = 100;
 const APP_CHARS: usize = 40;
 
+/// Shown as what started a session of `claude --bg`.
+const BACKGROUND: &str = "后台任务";
+
 /// Ancestors looked at to find who started a process.
 const MAX_DEPTH: usize = 64;
 
@@ -37,7 +40,13 @@ pub struct Registration {
     pub cwd: String,
     /// Name of the session unless it was only derived from the directory.
     name: Option<String>,
+    /// What started the process.
     app: String,
+    /// Whether it is not in the background, where another program manages the
+    /// process and would start it again if it was ended.
+    interactive: bool,
+    /// What `claude stop` calls a background session.
+    job: Option<String>,
     status: ExternalStatus,
     /// Session of this service the process belongs to.
     pub owner: Option<u64>,
@@ -107,7 +116,8 @@ fn registration(record: &Value, leaders: &Leaders) -> Result<Option<Registration
     let pid = record["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).filter(|&pid| pid > 1).ok_or("no pid")?;
     let session_id = text("sessionId").filter(|id| uuid::Uuid::parse_str(id).is_ok()).ok_or("no session id")?;
     let cwd = text("cwd").filter(|cwd| !cwd.is_empty()).ok_or("no directory")?;
-    let app = text("entrypoint").ok_or("no entrypoint")?;
+    let entrypoint = text("entrypoint").ok_or("no entrypoint")?;
+    let starter = other_starter(&record["kind"]);
     let registered_start = text("procStart").and_then(parse_start).ok_or("no start time")?;
     let Some(process) = ProcessInfo::of(pid).filter(ProcessInfo::is_ours) else { return Ok(None) };
     if process.started_at.abs_diff(registered_start) > START_TOLERANCE_SECS {
@@ -118,7 +128,9 @@ fn registration(record: &Value, leaders: &Leaders) -> Result<Option<Registration
         session_id: session_id.to_string(),
         cwd: cwd.to_string(),
         name: text("name").filter(|_| text("nameSource") != Some("derived")).map(|name| printable(name, TITLE_CHARS)).filter(|n| !n.is_empty()),
-        app: printable(app, APP_CHARS),
+        app: printable(starter.unwrap_or(entrypoint), APP_CHARS),
+        interactive: starter.is_none(),
+        job: text("jobId").filter(|id| is_job_id(id)).map(String::from),
         status: match text("status") {
             Some("busy") => ExternalStatus::Busy,
             Some("idle") => ExternalStatus::Idle,
@@ -129,6 +141,26 @@ fn registration(record: &Value, leaders: &Leaders) -> Result<Option<Registration
         has_terminal: process.has_terminal,
         stopped: process.stopped,
     }))
+}
+
+/// What started a process according to the `kind` of its registration; `None`
+/// if it was not started in the background, which `entrypoint` does not tell.
+fn other_starter(kind: &Value) -> Option<&str> {
+    if kind.is_null() {
+        return None;
+    }
+    match kind.as_str() {
+        Some("interactive") => None,
+        Some("bg") => Some(BACKGROUND),
+        // `cli` would be shown as a terminal.
+        Some("" | "cli") | None => Some("其他程序"),
+        other => other,
+    }
+}
+
+/// Whether the user can be told to type it in a command.
+fn is_job_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= APP_CHARS && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// What clients are told about the processes that do not belong to this
@@ -166,7 +198,11 @@ fn dir_name(cwd: &str) -> String {
 /// elsewhere that use it, this one included.
 fn take_over_blocked(r: &Registration, active_session: Option<u64>, sharing: usize) -> Option<String> {
     let app = source_label(&r.app);
-    if r.app != "cli" {
+    if r.app == BACKGROUND {
+        let stop = r.job.as_ref().map_or_else(|| "claude stop".to_string(), |job| format!("claude stop {job}"));
+        return Some(format!("由{app}启动，只能查看。要在这里继续，先在电脑上运行 {stop} 停掉它，再从历史会话恢复"));
+    }
+    if !r.interactive || r.app != "cli" {
         return Some(format!("由 {app} 启动，只能查看。要在这里继续，先在 {app} 里结束它，再从历史会话恢复"));
     }
     if !r.has_terminal {
@@ -445,6 +481,39 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn only_interactive_processes_may_be_taken_over() {
+        let (_child, process) = sleeper();
+        let listed = |changes: Value| {
+            let mut record = record(process);
+            record.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+            // The stand-in may run without a terminal.
+            let r = Registration { has_terminal: true, ..read(&record).unwrap().unwrap() };
+            let session = describe(&[r], |_| None, |_| None).remove(0);
+            (session.source_label().to_string(), session.take_over_blocked.unwrap_or_default())
+        };
+        assert_eq!(listed(serde_json::json!({})), ("终端".into(), String::new()));
+        assert_eq!(listed(serde_json::json!({"kind": null})), ("终端".into(), String::new()));
+
+        let (label, reason) = listed(serde_json::json!({"kind": "bg", "jobId": "e3e5efa2"}));
+        assert_eq!(label, "后台任务");
+        assert!(reason.contains("由后台任务启动") && reason.contains("claude stop e3e5efa2 停掉"), "{reason}");
+        for job in [Value::Null, "".into(), "x; rm -rf ~".into(), "-a".into()] {
+            let (_, reason) = listed(serde_json::json!({"kind": "bg", "jobId": job}));
+            assert!(reason.contains("claude stop 停掉"), "{reason}");
+        }
+        // Started in the background by a program that passes its name on.
+        assert_eq!(listed(serde_json::json!({"kind": "bg", "entrypoint": "t3-code"})).0, "后台任务");
+
+        let (label, reason) = listed(serde_json::json!({"kind": "robot"}));
+        assert_eq!(label, "robot");
+        assert!(reason.contains("由 robot 启动"), "{reason}");
+        for kind in [Value::from(3), "".into(), "cli".into()] {
+            let (label, reason) = listed(serde_json::json!({"kind": kind}));
+            assert!(label != "终端" && !reason.is_empty(), "{label} {reason}");
+        }
+    }
+
+    #[test]
     fn reasons_against_taking_over() {
         let process = ExternalProcess { pid: 10, started_at: 1 };
         let plain = Registration {
@@ -453,6 +522,8 @@ pub(super) mod tests {
             cwd: "/tmp/项目".into(),
             name: None,
             app: "cli".into(),
+            interactive: true,
+            job: None,
             status: ExternalStatus::Idle,
             owner: None,
             has_terminal: true,

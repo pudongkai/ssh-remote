@@ -295,8 +295,16 @@ mod tests {
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(ep.path()), 0o600);
         assert_eq!(mode(ep.path().parent().unwrap()), 0o700);
-        // The listener is gone but the file remains: a stale socket.
-        let _listener = LocalListener::bind(&ep).unwrap();
+        // The listener is gone but the file remains: a stale socket. Programs
+        // that other tests are starting may hold the old one for a moment.
+        let mut attempts = 0;
+        let _listener = loop {
+            match LocalListener::bind(&ep) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempts < 100 => attempts += 1,
+                result => break result.unwrap(),
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
         LocalStream::connect(&ep).unwrap();
     }
 

@@ -40,6 +40,9 @@ const MIN_QP: u32 = 18;
 /// frame: an encoder stops for good on one that exceeds the buffer, and even the
 /// coarsest keyframe of a noisy picture takes more than half of this.
 const BUFFER_BYTES_PER_PIXEL: f64 = 0.07;
+/// Average frames that have to fit in that buffer. Intel's encoder stops for good
+/// when a running stream gets a bitrate at which fewer than about two do.
+const BUFFER_FRAMES: f64 = 2.5;
 /// Keyframe interval for encoders that reject `ENCODER_GOP_FRAMES`.
 const FALLBACK_GOP_SECONDS: u32 = 10;
 
@@ -219,7 +222,8 @@ impl Stream {
     }
 
     fn configure(&mut self, settings: EncoderSettings) -> Result<()> {
-        let bitrate = settings.bitrate;
+        let bitrate = self.allowed_bitrate(settings.bitrate);
+        self.bitrate = bitrate;
         // Some encoders only take the rate control before the media types and
         // others only after them, so it is set both times and has to work the
         // second time.
@@ -278,6 +282,7 @@ impl Stream {
     /// Changes the bitrate of the running stream.
     fn change_bitrate(&mut self, bps: u32) -> Result<()> {
         ensure!(bps > 0, "bitrate is zero");
+        let bps = self.allowed_bitrate(bps);
         let mean = (&CODECAPI_AVEncCommonMeanBitRate, "change mean bitrate");
         let peak = (&CODECAPI_AVEncCommonMaxBitRate, "change peak bitrate");
         // The peak never falls below the mean on the way.
@@ -292,6 +297,16 @@ impl Stream {
         Ok(())
     }
 
+    /// `bps`, or less if the limited buffer is too small for it. That happens to
+    /// scaled pictures only, whose preset is that of the full size, and they
+    /// are replaced by larger ones at such a bitrate anyway.
+    fn allowed_bitrate(&self, bps: u32) -> u32 {
+        if !self.buffer_limited && bps >= self.max_bitrate {
+            return bps;
+        }
+        bps.min((f64::from(self.buffer_bytes) * 8.0 * f64::from(self.fps) / BUFFER_FRAMES) as u32)
+    }
+
     /// Limits the rate control buffer once the bitrate is below the preset's.
     /// It then stays the same whatever the bitrate: each change of its size
     /// costs a keyframe, and a frame that no longer fits stops the encoder.
@@ -304,7 +319,7 @@ impl Stream {
         match self.set(&CODECAPI_AVEncCommonBufferSize, &bytes.into()) {
             Ok(()) => {
                 self.buffer_limited = true;
-                tracing::debug!(encoder = %self.name, bytes, "rate control buffer limited");
+                tracing::debug!(encoder = %self.name, bytes, max_bitrate = self.allowed_bitrate(u32::MAX), "rate control buffer limited");
             }
             Err(e) => tracing::debug!(encoder = %self.name, bytes, error = format!("{e:#}"), "rate control buffer not limited"),
         }
@@ -346,7 +361,7 @@ impl Stream {
     fn set_output_type(&self, settings: EncoderSettings) -> Result<()> {
         let media_type = self.video_type(&MFVideoFormat_H264, settings)?;
         // SAFETY: valid object; the value has the documented type.
-        unsafe { media_type.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate) }?;
+        unsafe { media_type.SetUINT32(&MF_MT_AVG_BITRATE, self.bitrate) }?;
         let mut last = None;
         for profile in PROFILES {
             // SAFETY: valid objects.
@@ -915,6 +930,37 @@ mod tests {
                 let Some(mut encoder) = encoder_or_skip(&device, settings) else { return };
                 println!("{size:?} at {fps} fps, {bits_per_pixel} bits per pixel");
                 change_bitrates(&mut encoder, bitrate, divisor, &pictures);
+            }
+        }
+    }
+
+    /// Scaled pictures keep the preset of the full size, which is far above
+    /// what their own buffer is made for.
+    #[test]
+    fn scaled_pictures_survive_a_bitrate_raised_to_the_preset() {
+        let Some(device) = device_or_skip() else { return };
+        for bits_per_pixel in [0.15, 0.2] {
+            let preset = target_bitrate(PAGE.0, PAGE.1, 30, bits_per_pixel);
+            for (size, start) in [((1280, 720), 20_000), ((1280, 720), 60_000), ((1280, 720), usize::MAX), ((1920, 1080), 30_000)] {
+                let settings = EncoderSettings {
+                    bitrate: bitrate_for_frame_bytes(start, 30).min(preset),
+                    max_bitrate: preset,
+                    ..settings(size, 30)
+                };
+                let Some(mut encoder) = encoder_or_skip(&device, settings) else { return };
+                let mut pictures = Pictures::new(&device, size);
+                let mut row = 0;
+                for frame_bytes in [start, 30_000, 33_000, 37_000, 45_000, 55_000, usize::MAX, 10_000, 40_000] {
+                    encoder.set_bitrate(bitrate_for_frame_bytes(frame_bytes, 30).min(preset)).unwrap();
+                    let mut largest = 0;
+                    for i in 0..8 {
+                        row += 80;
+                        let encoded = encoder.encode(&pictures.text(row), false);
+                        let encoded = encoded.unwrap_or_else(|e| panic!("{size:?} from {start} to {frame_bytes} bytes, frame {i}: {e:#}"));
+                        largest = largest.max(encoded.unwrap().data.len());
+                    }
+                    println!("{size:?} from {start} to {frame_bytes}: largest frame {largest} bytes");
+                }
             }
         }
     }

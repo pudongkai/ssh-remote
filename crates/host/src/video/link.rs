@@ -14,7 +14,7 @@ use super::size::SizeChooser;
 const NEGOTIATION_TIME: Duration = Duration::from_secs(1);
 
 /// Video allowed to queue in front of the link, on top of what is in transit.
-const QUEUE_TIME: Duration = Duration::from_millis(40);
+const QUEUE_TIME: Duration = Duration::from_millis(70);
 
 /// The limit never assumes a link faster than this multiple of the preset
 /// bitrate, which bounds the backlog when a fast link suddenly slows down.
@@ -46,6 +46,22 @@ const SMALL_TRANSFER: Duration = Duration::from_millis(10);
 /// Upward steps of the estimate.
 const RAISE_FACTOR: f64 = 1.25;
 const RAISE_INTERVAL: Duration = Duration::from_millis(200);
+/// Steps come this slowly if the samples do not prove more bandwidth because
+/// the screen changes too rarely to fill the link.
+const PROBE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Video that waits for acknowledgements leaves gaps on the link that look like
+/// saved up credit, which hides a link that got faster. So this often, if the
+/// link may be faster, more data is allowed in flight to close the gaps. That
+/// lasts until this many samples in a row did not raise the estimate.
+const FILL_INTERVAL: Duration = Duration::from_secs(4);
+const FILL_SAMPLES: u32 = 5;
+const FILL_FACTOR: f64 = 1.5;
+
+/// A link that was idle for a moment may carry the next bytes faster than its
+/// bandwidth, as much as it could have sent in this time. Without allowing for
+/// that, video with short pauses looks like a link several times as fast.
+const BURST_CREDIT: Duration = Duration::from_millis(100);
 
 /// Burst credit and jitter are assumed to speed up a frame by less than this, so
 /// one that is fast even with this added to its time proves at least that
@@ -132,6 +148,10 @@ pub struct Link {
     next_seq: u64,
     in_flight: VecDeque<Sent>,
     last_ack: Option<Instant>,
+    /// Time without video on the link since the last measurement.
+    idle: Duration,
+    /// A picture had to wait for the link since the last measurement.
+    held_back: bool,
     bad_ack_logged: bool,
     bandwidth: Bandwidth,
     round_trip: RoundTrip,
@@ -149,6 +169,8 @@ impl Link {
             next_seq: 0,
             in_flight: VecDeque::new(),
             last_ack: None,
+            idle: Duration::ZERO,
+            held_back: false,
             bad_ack_logged: false,
             bandwidth: Bandwidth::default(),
             round_trip: RoundTrip::default(),
@@ -225,6 +247,8 @@ impl Link {
         let start = self.last_ack.map_or(arrival, |t| t.max(arrival));
         let transfer = now.saturating_duration_since(start).max(MIN_TRANSFER);
         let small = bytes < self.frame_target() as usize / 2;
+        self.idle += self.last_ack.map_or(BURST_CREDIT, |t| arrival.saturating_duration_since(t));
+        tracing::trace!(bytes, ?transfer, idle = ?self.idle, estimate = self.bandwidth.estimate, "video acknowledged");
         if self.bandwidth.estimate.is_none() {
             // Arriving too early means that the round trip is not known yet.
             let unknown = self.round_trip.min().is_none() || now <= start;
@@ -241,7 +265,9 @@ impl Link {
                 return;
             }
         }
-        self.bandwidth.add(bytes, transfer, now);
+        let idle = std::mem::take(&mut self.idle).min(BURST_CREDIT);
+        let filled = std::mem::take(&mut self.held_back) || self.bandwidth.fill_samples > 0;
+        self.bandwidth.add(Sample { bytes, transfer, idle, credit: self.bandwidth.credit, filled }, now);
     }
 
     /// Whether another frame may be encoded now.
@@ -249,10 +275,11 @@ impl Link {
         if self.mode(now) == Mode::Legacy || self.in_flight.is_empty() {
             return true;
         }
-        if keyframe || self.round_trip.wants_empty_link(now) {
-            return false;
-        }
-        self.limit().is_some_and(|limit| self.in_flight_bytes() <= limit)
+        let permitted = !keyframe
+            && !self.round_trip.wants_empty_link(now)
+            && self.limit().is_some_and(|limit| self.in_flight_bytes() <= limit);
+        self.held_back |= !permitted;
+        permitted
     }
 
     pub fn is_idle(&self) -> bool {
@@ -266,7 +293,8 @@ impl Link {
     /// Bytes that may be in flight before the next frame is added.
     fn limit(&self) -> Option<usize> {
         let preset = self.ceiling.map_or(f64::INFINITY, |p| f64::from(p.bitrate) * MAX_OVER_PRESET);
-        let bps = self.bandwidth.estimate?.min(preset);
+        let factor = if self.bandwidth.fill_samples > 0 { FILL_FACTOR } else { 1.0 };
+        let bps = (self.bandwidth.estimate? * factor).min(preset);
         let time = self.round_trip.min().unwrap_or_default() + QUEUE_TIME;
         Some((bps / 8.0 * time.as_secs_f64()) as usize)
     }
@@ -348,13 +376,29 @@ impl Link {
     }
 }
 
+struct Sample {
+    bytes: usize,
+    transfer: Duration,
+    /// Time the link was idle before it, and credit it may have had until then.
+    idle: Duration,
+    credit: Duration,
+    /// Video was sent as fast as the link allowed.
+    filled: bool,
+}
+
 /// Bandwidth estimate: drops at once, rises in steps or to what is proven.
 #[derive(Default)]
 struct Bandwidth {
     /// Bits per second.
     estimate: Option<f64>,
-    samples: VecDeque<(usize, Duration)>,
+    samples: VecDeque<Sample>,
+    /// Credit the link may have left after the last sample.
+    credit: Duration,
     raised: Option<Instant>,
+    lowered: Option<Instant>,
+    /// Samples left to take with more data in flight, and when that last ended.
+    fill_samples: u32,
+    filled: Option<Instant>,
 }
 
 impl Bandwidth {
@@ -372,23 +416,52 @@ impl Bandwidth {
         }
     }
 
-    fn add(&mut self, bytes: usize, transfer: Duration, now: Instant) {
-        self.samples.push_back((bytes, transfer));
+    /// The samples say how fast the link is at most, and, if saved up credit
+    /// carried a part of them, at least. The estimate is kept between the two.
+    fn add(&mut self, sample: Sample, now: Instant) {
+        let Sample { bytes, transfer, idle, .. } = sample;
+        self.samples.push_back(sample);
         if self.samples.len() > BANDWIDTH_SAMPLES {
             self.samples.pop_front();
         }
-        let bytes = self.samples.iter().map(|s| s.0).sum();
-        let transfer = self.samples.iter().map(|s| s.1).sum();
-        let measured = bits_per_second(bytes, transfer).max(MIN_BANDWIDTH);
-        let Some(estimate) = self.estimate else {
-            self.estimate = Some(measured);
+        let window_bytes = self.samples.iter().map(|s| s.bytes).sum();
+        let busy: Duration = self.samples.iter().map(|s| s.transfer).sum();
+        let idle_before: Duration = self.samples.iter().map(|s| s.idle).sum();
+        let most = bits_per_second(window_bytes, busy).max(MIN_BANDWIDTH);
+        let least = bits_per_second(window_bytes, busy + idle_before + self.samples[0].credit);
+        self.update(least, most, now);
+        // What the sample gained over the estimate came from the credit.
+        let usual = Duration::from_secs_f64(bytes as f64 * 8.0 / self.estimate.unwrap_or(most));
+        self.credit = (self.credit + idle).min(BURST_CREDIT).saturating_sub(usual.saturating_sub(transfer));
+    }
+
+    fn update(&mut self, least: f64, most: f64, now: Instant) {
+        let Some(estimate) = self.estimate.filter(|estimate| most > *estimate) else {
+            self.estimate = Some(most);
+            self.lowered = Some(now);
+            if self.fill_samples > 0 {
+                (self.fill_samples, self.filled) = (0, Some(now));
+            }
             return;
         };
-        if measured <= estimate {
-            self.estimate = Some(measured);
-        } else if self.raised.is_none_or(|t| now.saturating_duration_since(t) >= RAISE_INTERVAL) {
-            self.estimate = Some(measured.min(estimate * RAISE_FACTOR));
+        let waited = |since: Option<Instant>, time| since.is_none_or(|t| now.saturating_duration_since(t) >= time);
+        let proven = least > estimate;
+        let filled = self.samples.iter().any(|s| s.filled);
+        let may_raise = if proven {
+            waited(self.raised, RAISE_INTERVAL)
+        } else {
+            !filled && waited(self.raised, PROBE_INTERVAL) && waited(self.lowered, PROBE_INTERVAL)
+        };
+        if may_raise {
+            let limit = if proven { least } else { most };
+            self.estimate = Some(limit.min(estimate * RAISE_FACTOR));
             self.raised = Some(now);
+        }
+        if self.fill_samples > 0 {
+            self.fill_samples = if may_raise { FILL_SAMPLES } else { self.fill_samples - 1 };
+            self.filled = Some(now);
+        } else if filled && most > estimate * RAISE_FACTOR && waited(self.filled, FILL_INTERVAL) {
+            self.fill_samples = FILL_SAMPLES;
         }
     }
 }
@@ -480,8 +553,8 @@ mod tests {
         link.on_ack(1, now);
         assert!(!link.keyframe_in_flight());
         assert_eq!(link.bandwidth().map(|b| b.round()), Some(3_200_000.0));
-        // 400 KB/s * (50 + 40) ms = 36 KB.
-        link.on_sent(36_000, false, now);
+        // 400 KB/s * (50 + 70) ms = 48 KB.
+        link.on_sent(48_000, false, now);
         assert!(link.permits(false, now));
         assert!(!link.permits(true, now), "keyframes wait for an empty link");
         link.on_sent(1_000, false, now);
@@ -570,6 +643,24 @@ mod tests {
         link.on_sent(20_000, false, now);
         link.on_ack(4, now + MS * 850);
         assert!(link.bandwidth().unwrap() < 800_000.0);
+    }
+
+    /// A link of 3 Mbit/s that carries 37.5 KB at once after each pause.
+    #[test]
+    fn burst_credit_after_short_pauses_does_not_raise_the_estimate() {
+        let (mut link, mut now) = active(50);
+        link.on_sent(375_000, false, now);
+        now += MS * 1050;
+        link.on_ack(1, now);
+        for seq in 1..50 {
+            // Another picture waits for each frame to arrive.
+            link.on_sent(56_250, false, now);
+            link.permits(false, now + MS * 10);
+            now += MS * 100;
+            link.on_ack(seq + 1, now);
+            now += MS * 50;
+            assert!((link.bandwidth().unwrap() - 3_000_000.0).abs() < 300_000.0, "{:?}", link.bandwidth());
+        }
     }
 
     #[test]

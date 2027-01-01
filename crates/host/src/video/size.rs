@@ -41,9 +41,18 @@ const SCALES: [f64; 3] = [1.0, 0.75, 0.5];
 
 /// A level is used if it leaves frames at least this many bits per pixel.
 const MIN_BITS_PER_PIXEL: f64 = 0.09;
+/// A size in use is kept down to this, so that a varying estimate does not
+/// change it.
+const KEEP_BITS_PER_PIXEL: f64 = 0.07;
 /// What the next larger size needs before it is used again, and for how long.
 const RAISE_BITS_PER_PIXEL: f64 = 0.11;
-const RAISE_AFTER: Duration = Duration::from_secs(1);
+const RAISE_AFTER: Duration = Duration::from_secs(2);
+/// A larger size that the link did not carry for this long was a mistake. Each
+/// one costs a big keyframe, so the next attempt waits twice as long.
+const RAISE_PROVEN: Duration = Duration::from_secs(10);
+const MAX_RAISE_AFTER: Duration = Duration::from_secs(32);
+/// The link may have changed by then, so the wait is short again.
+const FORGET_MISTAKE: Duration = Duration::from_secs(60);
 
 /// Frames above this multiple of their target are more than the encoder can
 /// squeeze at this size.
@@ -75,12 +84,22 @@ pub struct Demand {
 }
 
 /// Picks the output size of large changes. Kept for a whole connection.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SizeChooser {
     level: usize,
     last_scaled: Option<Instant>,
+    /// Since when a larger size seems possible, and how long that has to last.
     raise_since: Option<Instant>,
+    raise_after: Duration,
+    last_raised: Option<Instant>,
+    last_mistake: Option<Instant>,
     disabled: bool,
+}
+
+impl Default for SizeChooser {
+    fn default() -> Self {
+        SizeChooser { level: 0, last_scaled: None, raise_since: None, raise_after: RAISE_AFTER, last_raised: None, last_mistake: None, disabled: false }
+    }
 }
 
 impl SizeChooser {
@@ -102,26 +121,31 @@ impl SizeChooser {
 
     /// Level for a large change encoded at `now`.
     pub fn choose(&mut self, demand: Demand, now: Instant) -> usize {
-        if self.disabled || demand.target >= demand.preset {
-            self.reset();
+        if self.disabled {
             return 0;
         }
+        let smallest = SCALES.len() - 1;
         let bits_per_pixel = |level: usize| {
             let (w, h) = scaled_size(demand.full, level);
             f64::from(demand.target) * 8.0 / (f64::from(w) * f64::from(h))
         };
-        let smallest = SCALES.len() - 1;
-        let best = (0..smallest).find(|&level| bits_per_pixel(level) >= MIN_BITS_PER_PIXEL).unwrap_or(smallest);
+        let at_preset = demand.target >= demand.preset;
+        let enough = |level: usize| at_preset || bits_per_pixel(level) >= MIN_BITS_PER_PIXEL;
+        let best = (0..smallest).find(|&level| enough(level)).unwrap_or(smallest);
+        let keep = self.level > 0 && bits_per_pixel(self.level) >= KEEP_BITS_PER_PIXEL;
         let scaled_recently = self.last_scaled.is_some_and(|t| now.saturating_duration_since(t) < REMEMBER);
         let too_big = demand.last_ratio > OVERSIZED || (self.level == 0 && scaled_recently);
-        if best > self.level && demand.continuous && too_big {
-            self.level = best;
-            self.raise_since = None;
-        } else if self.level > 0 && bits_per_pixel(self.level - 1) >= RAISE_BITS_PER_PIXEL {
+        if best > self.level && !keep && demand.continuous && too_big {
+            self.lower_to(best, now);
+        } else if self.level > 0 && (at_preset || bits_per_pixel(self.level - 1) >= RAISE_BITS_PER_PIXEL) {
+            if self.last_mistake.is_some_and(|t| now.saturating_duration_since(t) >= FORGET_MISTAKE) {
+                (self.raise_after, self.last_mistake) = (RAISE_AFTER, None);
+            }
             let since = *self.raise_since.get_or_insert(now);
-            if now.saturating_duration_since(since) >= RAISE_AFTER {
-                self.level -= 1;
+            if now.saturating_duration_since(since) >= self.raise_after {
+                self.level = if at_preset { 0 } else { self.level - 1 };
                 self.raise_since = None;
+                self.last_raised = Some(now);
             }
         } else {
             self.raise_since = None;
@@ -130,6 +154,21 @@ impl SizeChooser {
             self.last_scaled = Some(now);
         }
         self.level
+    }
+
+    fn lower_to(&mut self, level: usize, now: Instant) {
+        self.level = level;
+        self.raise_since = None;
+        if let Some(raised) = self.last_raised.take() {
+            let failed = now.saturating_duration_since(raised) < RAISE_PROVEN;
+            if failed {
+                self.raise_after = (self.raise_after * 2).min(MAX_RAISE_AFTER);
+                self.last_mistake = Some(now);
+                tracing::debug!(wait = ?self.raise_after, "the link did not carry the larger pictures");
+            } else {
+                self.raise_after = RAISE_AFTER;
+            }
+        }
     }
 }
 
@@ -211,11 +250,50 @@ mod tests {
         assert_eq!(chooser.choose(calm(30_000), at(100)), 2);
         assert_eq!(chooser.choose(calm(10_000), at(600)), 2, "the time starts over");
         assert_eq!(chooser.choose(calm(30_000), at(1000)), 2);
-        assert_eq!(chooser.choose(calm(30_000), at(2000)), 1);
+        assert_eq!(chooser.choose(calm(30_000), at(3000)), 1);
         assert_eq!(chooser.choose(calm(30_000), at(9000)), 1);
-        assert_eq!(chooser.choose(calm(69_120), at(9100)), 0);
+        chooser.choose(demand(10_000), at(20_000));
+        assert_eq!(chooser.choose(calm(69_120), at(21_000)), 2, "one high estimate proves nothing");
+        assert_eq!(chooser.choose(calm(69_120), at(23_000)), 0);
         chooser.disable();
-        assert_eq!(chooser.choose(demand(10_000), at(9200)), 0);
+        assert_eq!(chooser.choose(demand(10_000), at(23_100)), 0);
+    }
+
+    #[test]
+    fn a_varying_estimate_does_not_change_the_size() {
+        let start = Instant::now();
+        let mut chooser = SizeChooser::default();
+        for i in 0..100 {
+            let target = [30_000, 20_000, 26_000, 45_000][i % 4];
+            assert_eq!(chooser.choose(demand(target), start + Duration::from_millis(i as u64 * 100)), 1);
+        }
+        assert_eq!(chooser.choose(demand(15_000), start + Duration::from_secs(10)), 2);
+    }
+
+    /// How long a target stays high until the size goes up.
+    fn time_to_raise(chooser: &mut SizeChooser, now: &mut Instant) -> u64 {
+        let start = *now;
+        while chooser.choose(demand(55_000), *now) > 0 {
+            *now += Duration::from_millis(100);
+        }
+        now.saturating_duration_since(start).as_secs()
+    }
+
+    #[test]
+    fn each_raise_the_link_does_not_carry_doubles_the_wait() {
+        let mut now = Instant::now();
+        let mut chooser = SizeChooser::default();
+        for expected in [2, 4, 8, 16, 32, 32] {
+            assert_eq!(chooser.choose(demand(30_000), now), 1);
+            assert_eq!(time_to_raise(&mut chooser, &mut now), expected);
+            now += Duration::from_secs(5);
+        }
+        now += RAISE_PROVEN;
+        assert_eq!(chooser.choose(demand(30_000), now), 1);
+        assert_eq!(time_to_raise(&mut chooser, &mut now), 2, "the last raise was right");
+        assert_eq!(chooser.choose(demand(30_000), now), 1);
+        now += FORGET_MISTAKE;
+        assert_eq!(time_to_raise(&mut chooser, &mut now), 2, "the mistake is forgotten");
     }
 
     #[test]

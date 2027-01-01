@@ -295,8 +295,9 @@ fn stopping_the_service_lets_programs_finish() {
     let mut client = host.client();
     let id = client.shell("~");
     // Runs below the shell, which itself ends as soon as it is hung up.
-    let program = "trap 'sleep 1; touch saved; exit' HUP; echo up-$((1+1)); while :; do sleep 0.1; done";
-    client.run(id, &format!("sh -c \"{}\"", program.replace('$', "\\$")));
+    // The terminal can hang up more than once, which must not reach `touch`.
+    let program = "trap 'trap \"\" HUP; sleep 1; touch saved; exit' HUP; echo up-$((1+1)); while :; do sleep 0.1; done";
+    client.run(id, &format!("sh -c \"{}\"", program.replace('$', "\\$").replace('"', "\\\"")));
     client.wait_text("up-2");
     host.stop(libc::SIGTERM);
     assert!(host.home.path().join("saved").exists());

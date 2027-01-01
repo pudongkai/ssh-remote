@@ -344,6 +344,27 @@ fn sessions_of_other_programs_and_shared_ones_are_only_shown() {
     client.wait_created();
 }
 
+/// Claude Code's own service would start the session again.
+#[test]
+fn background_sessions_are_only_shown() {
+    let host = host();
+    let mut client = host.client();
+    let mut claude = elsewhere(&host, ID, OnTerm::Exit);
+    claude.register("jobId", "11111111");
+    claude.register("kind", "bg");
+    let found = list(&mut client);
+    assert_eq!(found[0].source_label(), "后台任务");
+    assert!(found[0].take_over_blocked.as_ref().unwrap().contains("claude stop 11111111"), "{found:?}");
+    client.send(TermMessage::OpenProgress { process: claude.process });
+    assert_eq!(wait_progress(&mut client).3, ["第一个问题"]);
+
+    take_over(&mut client, ID, claude.process);
+    assert!(wait_failure(&mut client).contains("后台任务"));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(claude.is_running());
+    assert!(running(&mut client).is_empty());
+}
+
 #[test]
 fn taking_over_goes_on_without_the_client() {
     let host = host();

@@ -111,6 +111,12 @@ pub struct Sim {
     pub jitter_ms: u32,
     random: u32,
     busy: Option<(Duration, Output)>,
+    /// Extra time the first frame of each size takes, as graphics cards need to
+    /// start an encoder.
+    pub start_time: Duration,
+    /// Time each frame takes from the screen to the send queue.
+    pub encode_time: Duration,
+    encoded_size: (u32, u32),
     pub arrivals: Vec<Arrival>,
     /// (time of arrival, round trip) of each measurement.
     pub rtts: Vec<(Duration, Duration)>,
@@ -134,6 +140,9 @@ impl Sim {
             jitter_ms: 0,
             random: 12345,
             busy: None,
+            start_time: Duration::ZERO,
+            encode_time: ENCODE_TIME,
+            encoded_size: (0, 0),
             arrivals: Vec::new(),
             rtts: Vec::new(),
             decode: None,
@@ -232,7 +241,12 @@ impl Sim {
         }
         if self.busy.is_none() {
             match self.stream.step(self.instant()) {
-                Step::Send(output) => self.busy = Some((self.now + ENCODE_TIME, output)),
+                Step::Send(output) => {
+                    let size = (output.width, output.height);
+                    let started = std::mem::replace(&mut self.encoded_size, size) != size;
+                    let time = self.encode_time + if started { self.start_time } else { Duration::ZERO };
+                    self.busy = Some((self.now + time, output));
+                }
                 Step::Wait(_) => {}
                 Step::Failed => panic!("no encoder"),
             }
@@ -363,6 +377,110 @@ mod tests {
     fn sim(net: Net, credit_ms: u32, size_rule: fn(u32, u32) -> u32) -> (Sim, Built) {
         let (factory, built) = fake_factory(size_rule);
         (Sim::new(net, credit_ms, HIGH, factory), built)
+    }
+
+    /// Encodes like a graphics card does a scrolling page: frames vary around
+    /// the target, and a keyframe at the preset's bitrate is huge.
+    struct Uneven {
+        settings: EncoderSettings,
+        frames: usize,
+        varies: &'static [u32],
+    }
+
+    impl VideoEncoder for Uneven {
+        fn encode(&mut self, _frame: &RawFrame, force: bool) -> Result<Option<EncodedFrame>> {
+            let EncoderSettings { width, height, fps, bitrate, max_bitrate } = self.settings;
+            let percent = self.varies[self.frames % self.varies.len()];
+            self.frames += 1;
+            let bytes = match force {
+                true if bitrate >= max_bitrate => width * height / 8,
+                true => width * height / 48,
+                false => bitrate / 8 / fps * percent / 100,
+            };
+            Ok(Some(EncodedFrame { data: vec![0; bytes as usize], keyframe: force }))
+        }
+
+        fn set_bitrate(&mut self, bps: u32) -> Result<()> {
+            self.settings.bitrate = bps;
+            Ok(())
+        }
+    }
+
+    const SCROLLING: &[u32] = &[60, 20, 30, 90, 145, 50, 150, 130, 40, 160, 165, 100, 20, 150, 60];
+    /// Some content needs far less than the target for a while.
+    const LIGHT_AND_HEAVY: &[u32] = &[
+        30, 35, 30, 40, 35, 30, 25, 30, 35, 30, 40, 35, 30, 25, 30, 35, 30, 40, 35, 30, 25, 150, 160, 155, 150, 170, 160, 150, 155,
+        165, 150, 160, 155, 150, 170, 160, 150, 155, 165,
+    ];
+
+    fn uneven(net: Net, credit_ms: u32, varies: &'static [u32]) -> Sim {
+        let factory: EncoderFactory = Box::new(move |settings| Ok(Box::new(Uneven { settings, frames: 0, varies })));
+        let mut sim = Sim::new(net, credit_ms, HIGH, factory);
+        (sim.start_time, sim.encode_time) = (MS * 450, MS * 45);
+        sim
+    }
+
+    /// Scrolls for a minute, with pauses between the frames in which a link may
+    /// save up burst credit.
+    fn check_uneven(net: Net, credit_ms: u32, varies: &'static [u32], source_fps: u64) {
+        let mut sim = uneven(net, credit_ms, varies);
+        let mut screen = changing(source_fps, |_| true);
+        sim.run(5_000, &mut screen);
+        let mut highest = 0;
+        for _ in 0..55 {
+            sim.run(1_000, &mut screen);
+            highest = highest.max(target_kbps(&sim));
+        }
+        let rtts = sim.sorted_rtts(5_000, 60_000);
+        let (median, p95) = (percentile(&rtts, 50), percentile(&rtts, 95));
+        let (sizes, fps) = (sizes(&sim, 5_000, 60_000), sim.fps(5_000, 60_000));
+        println!("{net:?} credit {credit_ms}, {source_fps}/s: rtt {median}/{p95}, {fps:.1} fps, target up to {highest}, {sizes:?}");
+        assert!(sizes.windows(2).all(|pair| pair[1] < pair[0]), "the size went up again");
+        assert!(highest < net.kbps * 13 / 10, "bandwidth overestimated");
+        let (min_fps, over) = if net == M3 { (7.5, 100) } else { (5.0, 150) };
+        assert!(fps >= min_fps);
+        assert!(median <= u64::from(net.rtt_ms) + over && p95 <= u64::from(net.rtt_ms) + 2 * over);
+    }
+
+    #[test]
+    fn uneven_frames_keep_their_size_on_a_slow_link() {
+        for varies in [SCROLLING, LIGHT_AND_HEAVY] {
+            for credit in [0, 100] {
+                for source_fps in [15, 30] {
+                    check_uneven(M3, credit, varies, source_fps);
+                    check_uneven(M1, credit, varies, source_fps);
+                }
+            }
+        }
+    }
+
+    /// A link that gets faster is noticed while the picture keeps changing, even
+    /// if the encoder leaves gaps between the frames.
+    #[test]
+    fn a_faster_link_is_noticed_while_scrolling() {
+        for credit in [0, 100] {
+            for encode_ms in [12, 45] {
+                for (kbps, rtt_ms) in [(8_000, 4), (8_000, 30), (10_000, 80), (15_000, 4), (10_000, 150)] {
+                    let mut sim = uneven(M3, credit, SCROLLING);
+                    sim.encode_time = MS * encode_ms;
+                    let mut screen = changing(30, |_| true);
+                    sim.run(15_000, &mut screen);
+                    sim.set_net(Net { kbps, rtt_ms });
+                    sim.run(25_000, &mut screen);
+                    let mut targets: Vec<u32> = (0..20)
+                        .map(|_| {
+                            sim.run(500, &mut screen);
+                            target_kbps(&sim)
+                        })
+                        .collect();
+                    targets.sort_unstable();
+                    let sizes = sizes(&sim, 40_000, 50_000);
+                    println!("{kbps} kbps {rtt_ms} ms, credit {credit}, encoding {encode_ms} ms: target {}, {sizes:?}", targets[10]);
+                    assert!(targets[10] > kbps * 11 / 20, "stuck at a low bandwidth");
+                    assert_eq!(sizes, [(WIDTH, HEIGHT)]);
+                }
+            }
+        }
     }
 
     fn target_kbps(sim: &Sim) -> u32 {
@@ -712,9 +830,9 @@ mod tests {
     fn keyframe_request_starts_the_bands_over() {
         let (mut sim, _) = sim(M3, 100, HARD_TO_SQUEEZE);
         let mut screen = changing(30, |now| now < 5_000);
-        sim.run(8_000, &mut screen);
+        sim.run(7_500, &mut screen);
         let before = sim.arrivals.len();
-        assert!(sim.arrived(6_000, 8_000).any(|a| a.keyframe), "sharpening has started");
+        assert!(sim.arrived(6_000, 7_500).any(|a| a.keyframe), "sharpening has started");
         request_keyframe(&sim.keyframe_requested, &sim.link);
         sim.run(12_000, &mut screen);
         let after = &sim.arrivals[before..];

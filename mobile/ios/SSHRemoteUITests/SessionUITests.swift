@@ -299,6 +299,8 @@ final class SessionUITests: XCTestCase {
         // The host starts over, for other tests.
         app.buttons["结束并关闭会话"].firstMatch.tap()
         app.alerts.buttons["结束会话"].tap()
+        // It is gone here before the host lists it elsewhere again.
+        XCTAssertTrue(app.staticTexts["重构解析器"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts.matching(identifier: "重构解析器").count, 1)
     }
 
