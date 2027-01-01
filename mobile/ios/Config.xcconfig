@@ -1,0 +1,7 @@
+// Settings of the app target. Signing for devices is set up in
+// Signing.local.xcconfig, which is not checked in; see README.md.
+
+PRODUCT_BUNDLE_IDENTIFIER = com.sshr.ios
+CODE_SIGN_STYLE = Automatic
+
+#include? "Signing.local.xcconfig"

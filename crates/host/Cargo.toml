@@ -1,0 +1,82 @@
+[package]
+name = "sshr-host"
+description = "sshr host service: screen capture, encoding, input injection over a local socket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sshr-host"
+path = "src/main.rs"
+
+[dependencies]
+sshr-proto = { workspace = true, features = ["logging", "dialog"] }
+sshr-clipboard = { path = "../clipboard" }
+anyhow.workspace = true
+fast_image_resize = "5"
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+openh264.workspace = true
+# The raw options of openh264's encoder.
+openh264-sys2 = { version = "0.9", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# Named by the code `windows::core::implement` generates.
+windows-core = "0.62"
+windows-service = "0.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+portable-pty = "0.9"
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+vt100.workspace = true
+core-graphics = { version = "0.25", features = ["highsierra"] }
+core-foundation = "0.10"
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSError", "NSString"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVPixelBufferPool", "CVReturn"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFCGTypes", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGGeometry"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "SCShareableContent", "SCStream", "block2", "dispatch2", "objc2-core-media", "objc2-core-graphics"] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std", "VTCompressionSession", "VTCompressionProperties", "VTSession", "VTErrors", "block2", "objc2", "objc2-core-media", "objc2-core-video"] }
+
+[dev-dependencies]
+sshr-proto = { workspace = true, features = ["test-support"] }
+sshr-clipboard = { path = "../clipboard", features = ["test-support"] }
+tempfile.workspace = true

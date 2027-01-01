@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<!-- Test picture for the latency measurement, driven by latency_probe through
+     injected clicks. ?scene=static|scroll|video|drag
+     The five squares at the top left are read back from the decoded video:
+     four bits of a counter that every click in the left half advances (lowest
+     bit first), then the running state, which a click in the right half flips. -->
+<html lang="en" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="google" content="notranslate">
+<title>sshr latency scene</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #fff; user-select: none; }
+  #marks { position: fixed; z-index: 9; left: 0; top: 0; display: flex; }
+  #marks div { width: 5vw; height: 5vw; background: #000; }
+  #marks div.on { background: #fff; }
+  #text { font: 16px/1.6 "Segoe UI", sans-serif; padding: 0 12vw 0 28vw; will-change: transform; }
+  #text p:nth-child(3n) { color: #b00020; }
+  #text p:nth-child(4n) { color: #1a4fb4; }
+  #text .box { height: 180px; margin: 12px 0; }
+  video { position: fixed; inset: 0; width: 100vw; height: 100vh; object-fit: fill; background: #444; }
+  body.drag { background: #f0f; }
+  body.drag #marks { display: none; }
+  body.drag #text { padding: 40px; color: #000; }
+</style>
+</head>
+<body>
+<div id="marks"><div></div><div></div><div></div><div></div><div></div></div>
+<script>
+const scene = new URLSearchParams(location.search).get("scene") || "static";
+const marks = document.querySelectorAll("#marks div");
+let count = 0, running = false, video = null, text = null, offset = 0, last = 0;
+
+function showMarks() {
+  marks.forEach((m, i) => m.classList.toggle("on", i < 4 ? !!(count >> i & 1) : running));
+}
+
+function buildText(paragraphs) {
+  const words = "remote desktop frame queue latency window scroll buffer packet encoder display network session keyboard".split(" ");
+  let seed = 7;
+  const random = n => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  text = document.createElement("div");
+  text.id = "text";
+  for (let i = 0; i < paragraphs; i++) {
+    const p = document.createElement("p");
+    p.textContent = i + ". " + Array.from({ length: 60 }, () => words[random(words.length)]).join(" ");
+    text.append(p);
+    if (i % 6 === 5) {
+      const box = document.createElement("div");
+      box.className = "box";
+      box.style.background = `linear-gradient(${random(360)}deg, hsl(${random(360)} 80% 60%), hsl(${random(360)} 80% 40%))`;
+      text.append(box);
+    }
+  }
+  document.body.append(text);
+}
+
+function scroll(now) {
+  if (!running) return;
+  // 1200 px/s, as a brisk wheel or touchpad scroll.
+  offset = (offset + Math.min(now - last, 100) * 1.2) % (text.scrollHeight - innerHeight);
+  last = now;
+  text.style.transform = `translateY(${-offset}px)`;
+  requestAnimationFrame(scroll);
+}
+
+function setRunning(on) {
+  running = on;
+  if (scene === "scroll" && on) { last = performance.now(); requestAnimationFrame(scroll); }
+  if (scene === "video") on ? video.play() : video.pause();
+}
+
+if (scene === "video") {
+  video = document.createElement("video");
+  Object.assign(video, { src: "motion.mp4", muted: true, loop: true, preload: "auto" });
+  document.body.append(video);
+} else {
+  buildText(scene === "scroll" ? 400 : 30);
+}
+if (scene === "drag") document.body.classList.add("drag");
+addEventListener("mousedown", e => {
+  if (scene === "drag") return;
+  if (e.clientX < innerWidth / 2) count = (count + 1) % 16; else setRunning(!running);
+  showMarks();
+});
+showMarks();
+</script>
+</body>
+</html>

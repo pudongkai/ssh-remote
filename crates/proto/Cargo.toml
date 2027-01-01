@@ -1,0 +1,47 @@
+[package]
+name = "sshr-proto"
+description = "Wire protocol, framing and transport threads shared by sshr and sshr-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_bytes.workspace = true
+postcard.workspace = true
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+# `logging::init_stderr` and friends, shared by both binaries.
+logging = ["dep:tracing-subscriber"]
+# `dialog::confirm` / `alert`: osascript on macOS, MessageBoxW / TaskDialogIndirect on Windows.
+dialog = []
+# Helpers for integration tests that run the binaries as child processes.
+test-support = []

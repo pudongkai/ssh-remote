@@ -1,0 +1,8 @@
+[bindings.kotlin]
+package_name = "com.sshr.core"
+cdylib_name = "sshr_mobile_core"
+android = true
+
+[bindings.swift]
+module_name = "SshrCore"
+ffi_module_name = "SshrCoreFFI"

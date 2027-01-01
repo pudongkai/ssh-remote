@@ -1,0 +1,31 @@
+[package]
+name = "sshr-mobile-core"
+description = "Terminal sessions for the iOS and Android apps: SSH, session protocol, reconnecting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "sshr_mobile_core"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+# Generates the Swift and Kotlin bindings; see scripts/build-mobile-*.sh.
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+sshr-proto.workspace = true
+russh.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uniffi.workspace = true
+
+[dev-dependencies]
+libc.workspace = true

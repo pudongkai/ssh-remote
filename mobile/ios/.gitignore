@@ -1,0 +1,4 @@
+Signing.local.xcconfig
+xcuserdata/
+.build/
+.swiftpm/
